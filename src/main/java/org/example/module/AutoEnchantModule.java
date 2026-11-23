@@ -148,6 +148,11 @@ public class AutoEnchantModule extends Module {
     private volatile List<String> markerDetails = List.of();
     /** Blank equipment frames: the pickup-chest declaration of one item type, no job attached. */
     private volatile List<String> blankDetails = List.of();
+    /**
+     * Frames the scan walked past but could not use, each with the item it shows (or "empty"). Printed with the layout
+     * so a frame that was never seen and a frame that was seen and rejected stop looking like the same failure.
+     */
+    private volatile List<String> ignoredFrameDetails = List.of();
     private volatile List<String> jobDetails = List.of();
     private volatile List<String> stationDetails = List.of();
     private volatile String detailSignature = "";
@@ -231,6 +236,8 @@ public class AutoEnchantModule extends Module {
         missingContainerUntil.clear();
         missingContainerMisses.clear();
         pickupChestMisses.clear();
+        emptyPickupProbes.clear();
+        emptyPickupUntil.clear();
         anvilSupplyEmptyRounds = 0;
         bookStockoutUntil.clear();
         bookStockoutLooks.clear();
@@ -333,14 +340,34 @@ public class AutoEnchantModule extends Module {
         List<String> problems = new ArrayList<>();
         int frameCount = 0;
         int unrecognizedMarkers = 0;
+        // Frames the walk went past but could not use. Kept in the layout log on purpose: "my redstone-dust frame does
+        // nothing" and "the scan never saw it" look identical from the outside, and the only way to tell them apart is
+        // to print the frames that were actually seen, including the empty ones.
+        List<String> ignoredFrames = new ArrayList<>();
+        double useRange = radius + 3.0;
+        // Frames just outside the sphere are reported too: a redstone-dust frame two blocks past the radius is
+        // indistinguishable from one that was never placed, and widening the range blindly would hide the setup error.
+        double probeRange = useRange + 12.0;
         for (Entity entity : CACHE.getEntityCache().getEntities().values()) {
             if (entity.getEntityType() != EntityType.ITEM_FRAME && entity.getEntityType() != EntityType.GLOW_ITEM_FRAME) continue;
-            if (entity.distanceSqTo(CACHE.getPlayerCache().getThePlayer()) > (radius + 3.0) * (radius + 3.0)) continue;
+            double distance = Math.sqrt(entity.distanceSqTo(CACHE.getPlayerCache().getThePlayer()));
+            if (distance > probeRange) continue;
+            if (distance > useRange) {
+                ItemStack far = entity.getMetadataValue(8, MetadataTypes.ITEM, ItemStack.class);
+                if (ignoredFrames.size() < 16) ignoredFrames.add("too far (" + Math.round(distance * 10) / 10.0
+                    + "m, range " + (int) useRange + "m) " + (far == null ? "empty" : describeItem(far))
+                    + " frame " + entity.blockPos() + " (" + attachedText(entity.blockPos(), entity) + ")");
+                continue;
+            }
             frameCount++;
             ItemStack shown = entity.getMetadataValue(8, MetadataTypes.ITEM, ItemStack.class);
             // An empty frame is decoration, a placeholder or a frame whose template was taken out: nothing to
             // declare and nothing to fix, so it must never show up as a marker issue.
-            if (shown == null) continue;
+            if (shown == null) {
+                if (ignoredFrames.size() < 12) ignoredFrames.add("empty frame " + entity.blockPos()
+                    + " (" + attachedText(entity.blockPos(), entity) + ")");
+                continue;
+            }
             String role = markerRole(shown);
             if (role == null) {
                 // Not a book/anvil/redstone marker: a damageable enchantItem frame says something about that item
@@ -350,6 +377,8 @@ public class AutoEnchantModule extends Module {
                 JobFrame jobFrame = jobFrame(entity, shown);
                 if (jobFrame == null) {
                     unrecognizedMarkers++;
+                    if (ignoredFrames.size() < 12) ignoredFrames.add(describeItem(shown) + " frame " + entity.blockPos()
+                        + " (" + attachedText(entity.blockPos(), entity) + ")");
                 } else if (!jobFrame.declaresTarget()) {
                     BlockPos container = jobFrame.containerPos();
                     if (container == null) {
@@ -427,6 +456,7 @@ public class AutoEnchantModule extends Module {
         stationDetails = List.copyOf(newStationDetails);
         markerDetails = List.copyOf(newMarkerDetails);
         blankDetails = List.copyOf(newBlankDetails);
+        ignoredFrameDetails = List.copyOf(ignoredFrames);
         jobDetails = jobs().stream()
             .map(this::describeJob)
             .toList();
@@ -444,14 +474,17 @@ public class AutoEnchantModule extends Module {
 
         // Only log the layout when it changed; the periodic scan would otherwise repeat the same lines forever.
         String signature = String.join("\n", stationDetails) + "\n--\n" + String.join("\n", markerDetails)
-            + "\n--\n" + String.join("\n", blankDetails) + "\n--\n" + String.join("\n", jobDetails);
+            + "\n--\n" + String.join("\n", blankDetails) + "\n--\n" + String.join("\n", ignoredFrameDetails)
+            + "\n--\n" + String.join("\n", jobDetails);
         if (!signature.equals(detailSignature)) {
             detailSignature = signature;
-            info("Auto-enchant scan layout ({} stations, {} markers, {} blank frames, {} jobs):",
-                stationDetails.size(), markerDetails.size(), blankDetails.size(), jobDetails.size());
+            info("Auto-enchant scan layout ({} stations, {} markers, {} blank frames, {} ignored frames, {} jobs):",
+                stationDetails.size(), markerDetails.size(), blankDetails.size(), ignoredFrameDetails.size(),
+                jobDetails.size());
             for (String line : stationDetails) info("  station {}", line);
             for (String line : markerDetails) info("  marker {}", line);
             for (String line : blankDetails) info("  blank {}", line);
+            for (String line : ignoredFrameDetails) info("  ignored {}", line);
             for (String line : jobDetails) info("  job {}", line);
         }
         // Warn once per change instead of every scan tick: the layout is only re-logged when it differs.
@@ -504,6 +537,10 @@ public class AutoEnchantModule extends Module {
         AutoEnchantConfig config = AutoEnchantPlugin.PLUGIN_CONFIG;
         List<JobFrame> previousFrames = List.copyOf(jobFrames);
         Map<String, BlockPos> boundChests = new LinkedHashMap<>();
+        // Last resort when neither the dust frame nor a blank frame declares a pickup chest: the chest the rest of the
+        // platform already fetches from. Without it a template hung while the dust frame was invisible is born
+        // chest-less and stays unrunnable until somebody notices.
+        BlockPos inheritedPickup = dominantPickupChest(config);
         int added = 0;
         boolean changed = false;
         for (JobFrame frame : frames) {
@@ -534,6 +571,7 @@ public class AutoEnchantModule extends Module {
                 if (output != null) job.outputChest = output;
                 BlockPos input = pickup != null ? pickup : blankChests.get(frame.item());
                 if (input == null) input = frame.containerPos();
+                if (input == null) input = inheritedPickup;
                 if (input != null) job.inputItemChest = input;
                 if (frame.declaresTarget()) importFrameSpec(job, frame);
                 // The frame is the declaration: no lamp, so the job starts enabled and the command owns the switch.
@@ -555,7 +593,7 @@ public class AutoEnchantModule extends Module {
                 }
             } else if (job.inputItemChest == null || BlockPos.ZERO.equals(job.inputItemChest)
                 || !isUsableContainer(job.inputItemChest)) {
-                BlockPos fallback = frame.containerPos();
+                BlockPos fallback = frame.containerPos() != null ? frame.containerPos() : inheritedPickup;
                 if (fallback != null && !fallback.equals(job.inputItemChest)) {
                     job.inputItemChest = fallback;
                     changed = true;
@@ -735,6 +773,29 @@ public class AutoEnchantModule extends Module {
             if (role.equals(marker.role()) && marker.containerPos() != null) return marker.containerPos();
         }
         return null;
+    }
+
+    /**
+     * The pickup chest the platform already agrees on: the container most enabled jobs fetch from, provided it is
+     * still a real, loaded container. Only used when a scan found neither a redstone-dust frame nor a blank frame for
+     * the item, so a template hung while the dust frame was missing still gets a chest instead of staying unrunnable.
+     */
+    private BlockPos dominantPickupChest(AutoEnchantConfig config) {
+        Map<BlockPos, Integer> counts = new LinkedHashMap<>();
+        for (AutoEnchantConfig.Enchant job : config.enchants.values()) {
+            if (job == null || job.inputItemChest == null) continue;
+            if (BlockPos.ZERO.equals(job.inputItemChest) || !isUsableContainer(job.inputItemChest)) continue;
+            counts.merge(job.inputItemChest, 1, Integer::sum);
+        }
+        BlockPos best = null;
+        int bestCount = 0;
+        for (Map.Entry<BlockPos, Integer> entry : counts.entrySet()) {
+            if (entry.getValue() > bestCount) {
+                best = entry.getKey();
+                bestCount = entry.getValue();
+            }
+        }
+        return best;
     }
 
     private boolean isUsableContainer(BlockPos pos) {
@@ -2080,6 +2141,18 @@ public class AutoEnchantModule extends Module {
      */
     private static final long PICKUP_RETRY_MS = 1_000L;
     /**
+     * Probes of an existing pickup chest that held nothing for any runnable job, before the look is throttled. The first
+     * few are free so a piece dropped in by hand is still caught the moment it appears - they cost about a second each
+     * anyway, since every probe is a walk to the chest and a window.
+     *
+     * <p>Past that the interval doubles to {@link #EMPTY_PICKUP_MAX_MS}. An empty chest is not a failure and never
+     * unloads a batch: nobody restocked it yet. But re-opening it every second for an hour is 3,600 windows, which is
+     * what made a platform with no blanks in stock look like a bot stuck in a loop.
+     */
+    private static final int EMPTY_PICKUP_FREE_PROBES = 3;
+    private static final long EMPTY_PICKUP_MIN_MS = 1_000L;
+    private static final long EMPTY_PICKUP_MAX_MS = 10_000L;
+    /**
      * Supply windows opened in a row that held no anvil. The container is there, so the missing-container check cannot
      * see this: the branch used to re-open the same barrel on the next tick, which came to roughly 150 opens per
      * minute. Measured on the live bot: an empty anvil supply ran like that for five hours (44k opens) with the batch
@@ -2109,6 +2182,14 @@ public class AutoEnchantModule extends Module {
      * platform in front of a chest that is not there any more. Cleared as soon as a window really opens there.
      */
     private final Map<BlockPos, Integer> pickupChestMisses = new HashMap<>();
+    /**
+     * Consecutive probes of a pickup chest that opened fine but held nothing any runnable job could take, keyed by the
+     * chest position. A chest that is there and empty is not a failure - nobody has restocked it yet - but probing it
+     * once a second forever reopens the same shulker thousands of times an hour and looks exactly like a stuck bot.
+     */
+    private final Map<BlockPos, Integer> emptyPickupProbes = new HashMap<>();
+    /** Earliest moment an idle pickup chest is worth opening again, keyed by position. */
+    private final Map<BlockPos, Long> emptyPickupUntil = new HashMap<>();
     /** Empty looks per book type in this stockout, keyed by {@code id|level}; cleared when the book arrives. */
     private final Map<String, Integer> bookStockoutLooks = new HashMap<>();
     /**
@@ -2388,9 +2469,28 @@ public class AutoEnchantModule extends Module {
             setWorkflowStatus("Enabled jobs have no reachable input chest");
             return;
         }
+        // A chest that just proved it has nothing for these jobs is skipped until its cooldown runs out, so the
+        // rotation can still visit the others. Only when every chest is cooling does the branch wait - otherwise an
+        // idle platform re-opened the same shulker every second for as long as nobody restocked it.
+        long now = System.currentTimeMillis();
+        List<BlockPos> ready = new ArrayList<>();
+        long soonest = Long.MAX_VALUE;
+        for (BlockPos pos : chests) {
+            long until = emptyPickupUntil.getOrDefault(pos, 0L);
+            if (until <= now) ready.add(pos);
+            else soonest = Math.min(soonest, until);
+        }
+        if (ready.isEmpty()) {
+            long waitMs = Math.max(EMPTY_PICKUP_MIN_MS, soonest - now);
+            setWorkflowStatus("Pickup chest at " + chests.getFirst() + " has nothing for an enabled job yet; "
+                + "looking again in " + Math.max(1L, (waitMs + 999L) / 1000L) + "s");
+            awaitRestockUntil(now + waitMs);
+            state = State.AWAIT_RESTOCK;
+            return;
+        }
         origin = Origin.INPUT_CHEST;
         // Rotate through the jobs: the iterator names the chest of the job whose turn it is.
-        openingPosition = pickupChest(chests);
+        openingPosition = pickupChest(ready);
         activeContainerId = 0;
         state = State.EVAL_RESTOCK;
     }
@@ -2675,16 +2775,34 @@ public class AutoEnchantModule extends Module {
         if (selected < 0) {
             // Nothing this chest can serve. The rotation moves on at once so the next chest (and the next job) gets its
             // turn; the chest itself is entered again when the rotation comes back to it.
-            // Nothing here this time: move the rotation on and enter the branch again on the next tick. No wait, no
-            // back-off - the same rule the trade module's state machine follows, so a piece dropped into the chest is
-            // picked up the moment it appears instead of after a timer.
+            //
+            // The first few probes stay back-to-back, so a piece dropped in by hand is picked up the moment it appears
+            // instead of after a timer. Past that the chest cools down exponentially: an idle platform used to reopen
+            // the same shulker every second for as long as nobody restocked it, which is a bot stuck in a loop by any
+            // other name. An empty chest is not a failure - it never unloads a batch, it only waits.
             BlockPos chest = openingPosition;
+            int probes = emptyPickupProbes.merge(chest, 1, Integer::sum);
+            long delay = probes <= EMPTY_PICKUP_FREE_PROBES ? 0L
+                : Math.min(EMPTY_PICKUP_MAX_MS,
+                    EMPTY_PICKUP_MIN_MS << Math.min(4, probes - EMPTY_PICKUP_FREE_PROBES - 1));
+            if (delay > 0) emptyPickupUntil.put(chest, System.currentTimeMillis() + delay);
             enchantIterator.next();
-            retryBranch("Pickup chest at " + chest + " has nothing for an enabled job");
+            String held = unfeedableNote(top);
+            String note = delay > 0
+                ? " (empty look " + probes + ", next look in " + delay / 1000L + "s)"
+                : " (empty look " + probes + ")";
+            if (probes == EMPTY_PICKUP_FREE_PROBES + 1) {
+                warn("Auto-enchant: pickup chest at {} held nothing for the enabled jobs {} looks in a row{}; "
+                    + "throttling the look to at most {}s", chest, probes, held, EMPTY_PICKUP_MAX_MS / 1000L);
+            }
+            retryBranch("Pickup chest at " + chest + " has nothing for an enabled job" + held + note);
             return;
         }
         // Stay on the job that just delivered instead of re-probing the empty ones in front of it.
         enchantIterator.select(chosenTarget);
+        // The chest served something, so its idle cooldown is over and the next fetch here is immediate again.
+        emptyPickupProbes.remove(openingPosition);
+        emptyPickupUntil.remove(openingPosition);
         // This piece came out of the chest itself: it is the one that advances the job rotation when it is finished.
         // The rest of its batch is adopted from the bag and must not rotate again (see completeTransaction).
         itemFromRestockBatch = false;
@@ -2727,6 +2845,37 @@ public class AutoEnchantModule extends Module {
             if (!applyResumePlan(catalog().enchantments(chosen))) markAttempt();
         }
         state = State.RESTOCK_INPUT_TAKE;
+    }
+
+    /**
+     * Names the pieces in this window that belong to an enabled job which cannot run yet, so an operator who restocked
+     * the wrong item learns why nothing is taken. Without it the only sign was "has nothing for an enabled job" while
+     * a stack of exactly the wanted item sat in the chest - the job was enabled, the piece matched, but the job had no
+     * pickup chest of its own and was dropped from the rotation.
+     */
+    private String unfeedableNote(int top) {
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        Map<String, String> reasons = new LinkedHashMap<>();
+        for (int slot = 0; slot < top; slot++) {
+            ItemStack stack = openContainer().getItemStack(slot);
+            if (stack == null) continue;
+            var job = jobFor(stack);
+            if (job.isEmpty()) continue;
+            String reason = null;
+            if (!runnableJobs().contains(job.get())) {
+                reason = jobIssue(job.get()) == null ? "not runnable" : jobIssue(job.get());
+            } else if (jobBlocked(job.get())) {
+                reason = "set aside until its enchantment book is back";
+            }
+            if (reason == null) continue;
+            counts.merge(job.get().displayName(), 1, Integer::sum);
+            reasons.putIfAbsent(job.get().displayName(), reason);
+        }
+        if (counts.isEmpty()) return "";
+        String held = counts.entrySet().stream()
+            .map(entry -> entry.getValue() + " " + entry.getKey() + " (" + reasons.get(entry.getKey()) + ")")
+            .collect(java.util.stream.Collectors.joining(", "));
+        return "; the chest holds " + held;
     }
 
     /**
