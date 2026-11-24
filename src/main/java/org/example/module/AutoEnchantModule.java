@@ -2903,6 +2903,8 @@ public class AutoEnchantModule extends Module {
      * already matches the target is unloaded, and a sword carrying only template enchantments is resumed where it
      * stands; only a sword carrying something the template does not want (or a level above the planned one) is reset.
      * Two swords of the same batch routinely differ here: one arrives with a bane book merged in, the next is blank.
+     * Pieces of a fresh batch are judged by {@link #needsResetInBatch}, which also cleans the dead subsets described
+     * there; this one stays as it is for a carried piece, whose own work is never thrown away lightly.
      */
     private boolean needsReset(ItemStack piece) {
         if (PLUGIN_CONFIG.renameOnly) return false;
@@ -2911,14 +2913,49 @@ public class AutoEnchantModule extends Module {
         return !withinPlan(current);
     }
 
+    /**
+     * The same question for a piece that was just withdrawn as part of a batch, where one extra case is worth
+     * cleaning: a piece carrying a <em>subset</em> of the template that is no node of the preset tree and has not
+     * finished a single enchantment of it.
+     *
+     * <p>Such a piece cannot walk the batch's step ladder - its next book is not the frontier's - so it fetches its
+     * own books one step at a time and drags the whole batch back to a per-piece rhythm (measured: a chest of junk
+     * with "unbreaking 1" on every piece turned a seven-piece batch into seven single-piece book trips). Nothing is
+     * lost by grinding it: every carried enchantment is below its target level, so the target book would overwrite it
+     * anyway, and until then it only adds prior-work penalty to every merge. A piece that <em>has</em> finished
+     * something (protection 4 on the way to the full set) keeps that work and walks its own plan instead.
+     */
+    private boolean needsResetInBatch(ItemStack piece) {
+        if (needsReset(piece)) return true;
+        if (PLUGIN_CONFIG.renameOnly) return false;
+        Map<String, Integer> current = normalizedEnchants(piece);
+        if (current.isEmpty() || current.equals(targetEnchants)) return false;
+        // Only a preset has a tree, and only a tree has nodes: without one there is nothing to align with.
+        if (targetPreset() == null) return false;
+        if (batchAligned(current)) return false;
+        for (var entry : current.entrySet()) {
+            Integer wanted = targetEnchants.get(entry.getKey());
+            if (wanted != null && entry.getValue() >= wanted) return false;
+        }
+        return true;
+    }
+
     /** Human-readable form of the {@link #needsReset} answer, for the per-piece trace line. */
     private String resetReason(ItemStack piece) {
+        return resetReason(piece, false);
+    }
+
+    /** Same, for a piece judged by the batch pass ({@code batch=true} adds the off-tree rule of the batch grind). */
+    private String resetReason(ItemStack piece, boolean batch) {
         if (PLUGIN_CONFIG.renameOnly) return "rename-only mode, enchantments are not judged";
         Map<String, Integer> current = catalog().enchantments(piece);
         if (current.isEmpty()) return "blank, nothing to take off";
         if (current.equals(targetEnchants)) return "already matches the target";
-        if (withinPlan(current)) return "only template enchantments, resuming as it is";
-        return "carries " + describeEnchants(current) + " outside the target, reset needed";
+        if (!withinPlan(current)) return "carries " + describeEnchants(current) + " outside the target, reset needed";
+        if (batch && needsResetInBatch(piece)) {
+            return "carries " + describeEnchants(current) + " off the plan tree, nothing finished, reset needed";
+        }
+        return "only template enchantments, resuming as it is";
     }
 
     /** True when every enchantment the enchantItem carries is part of the plan and no higher than the planned level. */
@@ -3481,12 +3518,13 @@ public class AutoEnchantModule extends Module {
     /**
      * Batch-wide reset decision, made once the batch is in the bag and before any book is fetched.
      *
-     * <p>Every carried piece of the job is compared with the template on its own (see {@link #needsReset}): a blank
-     * sword, one that already matches the template and one carrying only template enchantments are left alone; only
-     * the ones carrying something the template does not want are ground. The grinding itself then runs in
-     * <em>one</em> grindstone window for the whole batch - ten pieces cost one walk and one window instead of ten -
-     * and afterwards the batch returns to the per-piece enchanting loop, which plans each piece from its own (now
-     * blank) enchantments and fetches the books the whole batch needs in a single campaign.
+     * <p>Every carried piece of the job is compared with the template on its own (see {@link #needsResetInBatch}): a
+     * blank sword, one that already matches the template and one carrying a node of the plan tree are left alone;
+     * the ones carrying something the template does not want - and the ones carrying a dead subset that is no node
+     * of the tree - are ground. The grinding itself then runs in <em>one</em> grindstone window for the whole batch -
+     * ten pieces cost one walk and one window instead of ten - and afterwards the batch returns to the per-piece
+     * enchanting loop, which now finds every piece on the same ladder and fetches the books the whole batch needs in
+     * a single campaign.
      */
     private void beginBatchGrind() {
         if (target == null && batchJob != null) target = batchJob;
@@ -3515,8 +3553,8 @@ public class AutoEnchantModule extends Module {
         batchGrindPass = true;
         batchGrindTotal = candidates.size();
         batchGrindDone = 0;
-        trace("batch grind pass: {} of this batch's piece(s) carry enchantments outside the template; "
-            + "one window for all of them", batchGrindTotal);
+        trace("batch grind pass: {} of this batch's piece(s) need cleaning; one window for all of them",
+            batchGrindTotal);
         adoptGrindPiece(candidates.getFirst());
         openingPosition = configured;
         state = State.GRINDSTONE_GO_TO_CHEST;
@@ -3542,10 +3580,10 @@ public class AutoEnchantModule extends Module {
             if (job.isEmpty() || job.get() != target) continue;
             if (isCoolingDown(stack) || isCursedPiece(stack)) continue;
             if (isDeliverable(target, stack)) continue;
-            boolean reset = needsReset(stack);
+            boolean reset = needsResetInBatch(stack);
             // One line per piece, but only on the opening scan: re-scanning between two pieces would repeat the same
             // nine "nothing to do" lines for every piece of the batch.
-            if (verbose) trace("batch grind check: slot {} {} -> {}", slot, describeItem(stack), resetReason(stack));
+            if (verbose) trace("batch grind check: slot {} {} -> {}", slot, describeItem(stack), resetReason(stack, true));
             if (reset) slots.add(slot);
         }
         return slots;
