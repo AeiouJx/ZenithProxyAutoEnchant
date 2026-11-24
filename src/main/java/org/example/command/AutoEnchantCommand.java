@@ -744,9 +744,11 @@ public class AutoEnchantCommand extends Command {
 
     public String printAllEnchants() {
         StringBuilder sb = new StringBuilder();
-        var trades = PLUGIN_CONFIG.enchants;
+        // Priority order, not map order: with two plans for one item type the number in front has to say which one
+        // the picker tries first, otherwise the listing cannot explain why a sword came out with the cheaper set.
+        var trades = MODULE.get(AutoEnchantModule.class).jobEntriesByPriority();
         int index = 1;
-        for (var entry : trades.entrySet()) {
+        for (var entry : trades) {
             var id = entry.getKey();
             var trade = entry.getValue();
             sb

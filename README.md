@@ -6,17 +6,20 @@ Target: Minecraft Java 1.21.4 (`gradle.properties: mc`, a 1.21.11 preset dataset
 
 ## How the workshop is laid out
 
-Everything is declared by item frames; no coordinates have to be typed in. Each frame resolves to the first container **below** it (chest, trapped chest, barrel or shulker box, up to 8 blocks down).
+Everything is declared by item frames; no coordinates have to be typed in. A frame first tries the block it is mounted on, then the first container **below** it (chest, trapped chest, barrel or shulker box, up to 8 blocks down).
 
 | Frame holds | Meaning |
 | --- | --- |
-| A damageable piece of equipment | A job template for that item type. Its enchantments become the target set, its name becomes the rename target, and the container below it receives finished **and** half-done pieces. |
+| A damageable piece of equipment (enchanted or named) | A job template. Its enchantments become the target set and its name becomes the rename target. **The frame is the switch**: on the platform = job enabled, taken down = disabled but never deleted. |
+| Blank equipment (no enchantments, no name) | Only says where that item type is picked up; never creates or toggles a job. |
 | An enchanted book | The supply chest for that enchantment (`sharpness`, `mending`, …). |
 | An anvil (any damage stage) | The anvil restock chest. |
-| Redstone dust | The shared pickup chest for equipment. |
-| A redstone lamp above any frame | Job switch: lit = on, unlit = off (no lamp = the stored setting wins). |
+| Redstone dust | The shared pickup chest (blanks go in here). |
+| Redstone block | The shared deposit chest (finished, half-done and failed pieces). |
 
-A frame that is empty or holds anything else is decoration and is ignored; a leftover redstone-block frame from older versions is skipped silently.
+One item type can hang **several templates with different target sets** — the guide ships `sword.all` and `sword.no_fire_knockback`, for instance. Each becomes its own job with its own books, and the frames are tried **left to right (lower x first)**: the preferred plan runs until one of its books is missing, then the next template of that item takes over; the preferred plan comes back on its own once the book is restocked. Identical target sets are not a second plan: that is reported as a duplicate frame.
+
+A frame that is empty or holds anything else is decoration and is ignored.
 
 ## Quick start
 
@@ -49,7 +52,7 @@ Start with `enabled` off and a test world: this plugin moves real items through 
 
 ## How it works, in one paragraph
 
-A batch is topped up to `batchSize` counting every piece already carried. All pieces are compared with the template first, and those carrying anything outside it are ground blank in a single grindstone window. Books are then withdrawn per step of the wiki merge tree — only the enchantment types the batch's current step still needs, at most `free slots - 1`, one whole type or none. Every merge is checked against the server's preview (cost, result enchantments, name); a piece that cannot be aligned with the tree goes to the semi-finished side instead of being re-ordered by hand. XP comes from the proxy's KillAura in short kill windows, and only its `enabled` flag is touched. Finished pieces stay in the bag until the batch is done and are then unloaded in one pass.
+A batch is topped up to `batchSize` counting every piece already carried. All pieces are compared with the template first, and those carrying anything outside it are ground blank in a single grindstone window. Books are then withdrawn per step of the wiki merge tree — only the enchantment types the batch's current step still needs, at most `free slots - 1`, one whole type or none. Every merge is checked against the server's preview (cost, result enchantments, name); a piece that cannot be aligned with the tree goes to the semi-finished side instead of being re-ordered by hand. XP comes from the proxy's KillAura in short kill windows, and only its `enabled` flag is touched. A workflow that has nothing to do — a missing book chest, an empty pickup chest, every job waiting for a book — keeps the aura on and clears the mobs at the exp spot until the wait is over. Finished pieces stay in the bag until the batch is done and are then unloaded in one pass.
 
 The reasoning behind these rules, the measured numbers (15.4 s per piece, where the time goes, why an open click sometimes needs a retry) and the full state machine are in [design.md](design.md).
 

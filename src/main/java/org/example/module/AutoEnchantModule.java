@@ -53,6 +53,7 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -103,13 +104,13 @@ public class AutoEnchantModule extends Module {
      */
     public record JobFrame(String item, BlockPos framePos, BlockPos containerPos,
                            Map<String, Integer> enchantments, String customName) {
-        /** Signature of the displayed template; a changed signature re-imports the target set on the next scan. */
+        /**
+         * Signature of the displayed template: the enchantment set plus the rename target, normalised the same way a
+         * stored job is. It is what tells two templates of one item type apart - the enchantment <em>set</em> is the
+         * whole declaration, the merge tree behind it is the catalogue's business, not the template's.
+         */
         public String spec() {
-            String enchants = enchantments.entrySet().stream()
-                .sorted(Map.Entry.comparingByKey())
-                .map(entry -> entry.getKey() + "=" + entry.getValue())
-                .collect(java.util.stream.Collectors.joining(","));
-            return enchants + "|" + (customName == null ? "" : customName);
+            return specKey(enchantments, customName);
         }
 
         /** True when the template actually states a target: enchantments or a name. A blank enchantItem states nothing. */
@@ -142,6 +143,10 @@ public class AutoEnchantModule extends Module {
     private volatile List<String> configProblems = List.of();
     /** Enabled, complete jobs; refreshed by {@link #revalidateConfig()} instead of on every state-machine tick. */
     private volatile List<AutoEnchantConfig.Enchant> runnableJobs = List.of();
+    /** Same jobs as a set, for the per-slot picker: {@code List.contains} per slot per tick adds up. */
+    private volatile Set<AutoEnchantConfig.Enchant> runnableSet = Set.of();
+    /** {@link #jobs()} in priority order, rebuilt by {@link #revalidateConfig()} and invalidated there. */
+    private volatile List<AutoEnchantConfig.Enchant> orderedJobs;
     /** Round-robin over {@link #runnableJobs}, the way the trader rotates its trades. */
     private final EnchantIterator enchantIterator = new EnchantIterator();
     private volatile List<String> markerProblems = List.of();
@@ -191,6 +196,17 @@ public class AutoEnchantModule extends Module {
     private volatile long killWindowStartMobs;
     /** Step the workflow returns to when the window closes. */
     private State afterKillWindowState = State.ENTRYPOINT;
+    /**
+     * True while the idle farm owns the aura: the workflow is parked (a restock wait, a missing container, every job
+     * waiting for a book) and killing the mobs around the exp spot is the only useful thing left to do. See
+     * {@link #maintainIdleKill()}.
+     */
+    private volatile boolean idleKillActive;
+    /**
+     * Absolute end of the current restock/idle wait. The wait is measured against this instant instead of a tick
+     * counter so an idle fight in the middle of it can never stretch the wait itself.
+     */
+    private volatile long restockDeadlineMs;
 
     @Override
     public boolean enabledSetting() {
@@ -249,6 +265,8 @@ public class AutoEnchantModule extends Module {
         waitForRestockTimer.reset();
         waitForActionTimer.reset();
         stopXpFarming();
+        idleKillActive = false;
+        restockDeadlineMs = 0;
         switchKillAura(false);
         xpInterrupted = false;
         abort();
@@ -425,6 +443,10 @@ public class AutoEnchantModule extends Module {
             addProblem(problems, "job frame " + jobFrame.framePos() + " (" + jobFrame.item()
                 + "): no container attached or below it, and no " + missing);
         }
+        // Physical order before anything is created: the frame position is the job's priority (left to right), and
+        // using it for creation too means a fresh platform numbers its plans the way the wall is laid out, not the
+        // way the entity cache happened to enumerate it.
+        foundJobFrames.sort(Comparator.comparing(JobFrame::framePos, FRAME_ORDER));
         int newJobs = applyJobFrames(foundJobFrames, problems, deposit, pickup, blankChests, frameCount > 0);
         boolean bindingsChanged = applyMarkerBindings(foundMarkers);
 
@@ -520,6 +542,59 @@ public class AutoEnchantModule extends Module {
     }
 
     /**
+     * Target-set signature, the identity of a job within one item type: {@code sharpness=5,looting=3|name}.
+     *
+     * <p>Both sides build it through this method - a freshly scanned template and a stored job - so a scan can tell
+     * "the same plan, hang it back up" from "a second plan for the same item". Names are trimmed because the import
+     * trims them; enchantment ids are reduced to their registry short form for the same reason.
+     */
+    private static String specKey(Map<String, Integer> enchantments, String customName) {
+        String enchants = enchantments == null ? "" : enchantments.entrySet().stream()
+            .sorted(Map.Entry.comparingByKey())
+            .map(entry -> EnchantPresetCatalog.shortId(entry.getKey()) + "=" + entry.getValue())
+            .collect(java.util.stream.Collectors.joining(","));
+        String name = customName == null ? "" : customName.trim();
+        // A name longer than the anvil field is cut on import; cutting it here too keeps both sides identical.
+        if (name.length() > 50) name = name.substring(0, 50);
+        return enchants + "|" + name;
+    }
+
+    /** The target set a stored job declares, in the same form a scanned template produces. */
+    private static String jobSpec(AutoEnchantConfig.Enchant job) {
+        Map<String, Integer> target = new LinkedHashMap<>();
+        if (job != null && job.itemEnchantments != null) {
+            job.itemEnchantments.forEach((id, level) -> target.put(EnchantPresetCatalog.shortId(id), level));
+        }
+        return specKey(target, job == null ? "" : job.getRenameName());
+    }
+
+    /**
+     * Template priority: lower x first, then lower z, then lower y. A purely physical rule the platform can be built
+     * around - hanging the preferred plan's frame further left makes it the preferred job, no setting to keep in sync.
+     */
+    private static final Comparator<BlockPos> FRAME_ORDER =
+        Comparator.comparingInt(BlockPos::x).thenComparingInt(BlockPos::z).thenComparingInt(BlockPos::y);
+
+    /** Jobs with a template frame first (by frame position), command-added jobs last, ties in config order. */
+    private static final Comparator<AutoEnchantConfig.Enchant> JOB_ORDER = Comparator
+        .comparing((AutoEnchantConfig.Enchant job) -> job.framePos == null || BlockPos.ZERO.equals(job.framePos))
+        .thenComparing(job -> job.framePos == null ? BlockPos.ZERO : job.framePos, FRAME_ORDER);
+
+    /** Stable, unique name of a job: its key in {@code config.enchants}. Used by every per-job timer. */
+    private String jobKey(AutoEnchantConfig.Enchant job) {
+        if (job == null) return "";
+        AutoEnchantConfig config = AutoEnchantPlugin.PLUGIN_CONFIG;
+        if (config != null) {
+            for (Map.Entry<String, AutoEnchantConfig.Enchant> entry : config.enchants.entrySet()) {
+                if (entry.getValue() == job) return entry.getKey();
+            }
+        }
+        // A job that was just removed from the map keeps a usable name for its last log lines.
+        return EnchantPresetCatalog.shortId(job.item == null ? "" : job.item) + "@"
+            + (job.framePos == null || BlockPos.ZERO.equals(job.framePos) ? "-" : job.framePos);
+    }
+
+    /**
      * Creates missing job entries for the scanned frames and keeps existing ones in sync.
      *
      * <p>A frame is the on/off switch now: a job whose template frame is present is enabled, a job whose template
@@ -529,14 +604,21 @@ public class AutoEnchantModule extends Module {
      * picked up, so it is a chest declaration, never a job. The pickup chest is the redstone-dust frame's container,
      * else the blank frame's container, else the template frame's own container. The deposit chest is the
      * redstone-block frame's container, else the template frame's own container, which keeps an older per-job
-     * platform working. A template whose enchantments or name changed is re-imported. Two templates for the same
-     * enchantItem are reported instead of silently fighting over the output chest.
+     * platform working. A template whose enchantments or name changed is re-imported.
+     *
+     * <p>One item type may declare several jobs: the guide itself ships several target sets per slot (a sword with
+     * and without fire aspect and knockback), and each is a separate plan with its own books, rename and stockout
+     * mark. Frames are ordered by position, so the leftmost template of an item type is the preferred plan; only an
+     * exact duplicate - same item, same target set - is reported instead of silently merged.
      */
     private int applyJobFrames(List<JobFrame> frames, List<String> problems, BlockPos deposit, BlockPos pickup,
                                Map<String, BlockPos> blankChests, boolean platformVisible) {
         AutoEnchantConfig config = AutoEnchantPlugin.PLUGIN_CONFIG;
         List<JobFrame> previousFrames = List.copyOf(jobFrames);
-        Map<String, BlockPos> boundChests = new LinkedHashMap<>();
+        // One job per declared target set, so a duplicate is two frames of the *same* plan - two different plans of one
+        // item type are the whole point and must both survive.
+        Map<String, JobFrame> announced = new LinkedHashMap<>();
+        Set<AutoEnchantConfig.Enchant> claimed = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         // Last resort when neither the dust frame nor a blank frame declares a pickup chest: the chest the rest of the
         // platform already fetches from. Without it a template hung while the dust frame was invisible is born
         // chest-less and stays unrunnable until somebody notices.
@@ -544,28 +626,27 @@ public class AutoEnchantModule extends Module {
         int added = 0;
         boolean changed = false;
         for (JobFrame frame : frames) {
-            BlockPos previousChest = boundChests.putIfAbsent(frame.item(), frame.containerPos());
-            if (previousChest != null && frame.containerPos() != null && !previousChest.equals(frame.containerPos())) {
-                addProblem(problems, "duplicate frame for " + frame.item() + ": " + previousChest + " and "
-                    + frame.containerPos() + " — keeping " + previousChest);
+            String signature = frame.item() + "|" + frame.spec();
+            JobFrame duplicate = announced.putIfAbsent(signature, frame);
+            if (duplicate != null) {
+                addProblem(problems, "duplicate frame for " + frame.item() + " with the same target set: "
+                    + duplicate.framePos() + " and " + frame.framePos() + " — keeping " + duplicate.framePos());
                 continue;
             }
-            AutoEnchantConfig.Enchant job = null;
-            for (AutoEnchantConfig.Enchant candidate : config.enchants.values()) {
-                if (candidate != null && frame.item().equals(EnchantPresetCatalog.shortId(candidate.item))) {
-                    job = candidate;
-                    break;
-                }
-            }
-            JobFrame previous = previousFrames.stream()
-                .filter(old -> old.item().equals(frame.item()))
-                .findFirst().orElse(null);
-            boolean templateChanged = previous == null || !previous.spec().equals(frame.spec());
+            AutoEnchantConfig.Enchant job = claimJob(config, claimed, frame);
+            // A template that was not on the platform last scan is either new or just edited: import it. One that was
+            // already there is left alone, so a target set or name set by hand survives every later scan.
+            boolean templateChanged = previousFrames.stream()
+                .noneMatch(old -> old.item().equals(frame.item()) && old.spec().equals(frame.spec()));
             if (job == null) {
+                // A plain item key for the first plan, then the first free `_N`: with several plans per item type a
+                // single `_2` fallback would overwrite an existing second plan and take over its chests.
                 String key = frame.item();
-                if (config.enchants.containsKey(key)) key = key + "_2";
+                for (int n = 2; config.enchants.containsKey(key); n++) key = frame.item() + "_" + n;
                 job = new AutoEnchantConfig.Enchant();
                 job.item = frame.item();
+                job.framePos = frame.framePos();
+                claimed.add(job);
                 config.enchants.put(key, job);
                 BlockPos output = deposit != null ? deposit : frame.containerPos();
                 if (output != null) job.outputChest = output;
@@ -579,6 +660,10 @@ public class AutoEnchantModule extends Module {
                 added++;
                 changed = true;
                 continue;
+            }
+            if (job.framePos == null || !job.framePos.equals(frame.framePos())) {
+                job.framePos = frame.framePos();
+                changed = true;
             }
             // The pickup chest: the redstone-dust frame wins for the whole platform, then this item's blank frame
             // (the platform's own declaration of where its blanks live), then the template frame's container. The
@@ -614,12 +699,13 @@ public class AutoEnchantModule extends Module {
         // disabled in place. Nothing is ever deleted, so re-hanging the template restores the old entry (targets,
         // name and chests) without re-importing it. Only trusted when this scan actually saw frames - running `scan`
         // from somewhere else must not switch the whole platform off.
+        //
+        // The switch belongs to the frame that declared the job, not to the item type: with two sword plans on the
+        // platform, taking one template down must disable that plan alone and leave the other running.
         if (platformVisible) {
-            java.util.Set<String> declared = frames.stream().map(JobFrame::item)
-                .collect(java.util.stream.Collectors.toSet());
             for (AutoEnchantConfig.Enchant job : config.enchants.values()) {
                 if (job == null) continue;
-                boolean present = declared.contains(EnchantPresetCatalog.shortId(job.item == null ? "" : job.item));
+                boolean present = claimed.contains(job);
                 if (job.enabled != present) {
                     job.enabled = present;
                     changed = true;
@@ -631,6 +717,44 @@ public class AutoEnchantModule extends Module {
             revalidateConfig();
         }
         return added;
+    }
+
+    /**
+     * The job a scanned template frame declares, or {@code null} when it declares a new one.
+     *
+     * <p>The frame's own position is the first identity: replacing the displayed item in an existing frame edits that
+     * plan rather than creating a second one. A frame that moved is matched by its item and target set instead, so
+     * rebuilding the wall keeps every entry. A job already claimed by another frame is never claimed twice - that is
+     * what leaves duplicate frames reported instead of silently merging two plans.
+     */
+    private AutoEnchantConfig.Enchant claimJob(AutoEnchantConfig config, Set<AutoEnchantConfig.Enchant> claimed,
+                                               JobFrame frame) {
+        for (AutoEnchantConfig.Enchant candidate : config.enchants.values()) {
+            if (candidate == null || claimed.contains(candidate)) continue;
+            if (candidate.framePos == null || !candidate.framePos.equals(frame.framePos())) continue;
+            if (!frame.item().equals(EnchantPresetCatalog.shortId(candidate.item))) continue;
+            claimed.add(candidate);
+            return candidate;
+        }
+        for (AutoEnchantConfig.Enchant candidate : config.enchants.values()) {
+            if (candidate == null || claimed.contains(candidate)) continue;
+            if (!frame.item().equals(EnchantPresetCatalog.shortId(candidate.item))) continue;
+            if (!jobSpec(candidate).equals(frame.spec())) continue;
+            claimed.add(candidate);
+            return candidate;
+        }
+        // Last: a config written before frames were the identity (no framePos) whose target set was edited by hand.
+        // When exactly one job of this item is left unclaimed it can only be this frame's, and adopting it keeps an
+        // upgrade from leaving the old entry disabled next to a fresh duplicate.
+        AutoEnchantConfig.Enchant only = null;
+        for (AutoEnchantConfig.Enchant candidate : config.enchants.values()) {
+            if (candidate == null || claimed.contains(candidate)) continue;
+            if (!frame.item().equals(EnchantPresetCatalog.shortId(candidate.item))) continue;
+            if (only != null) return null;
+            only = candidate;
+        }
+        if (only != null) claimed.add(only);
+        return only;
     }
 
     /**
@@ -697,10 +821,17 @@ public class AutoEnchantModule extends Module {
         return changed;
     }
 
-    /** One-line summary of a job for scan/list output: switch, target set, resolved plan and chests. */
+    /**
+     * One-line summary of a job for scan/list output: priority, switch, its template frame, target set, resolved plan
+     * and chests. The priority number is the order the picker tries the plans of one item type in.
+     */
     public String describeJob(AutoEnchantConfig.Enchant job) {
-        return (job.enabled ? "[on] " : "[off] ") + job.displayName() + " | " + planLabel(job) + " "
-            + enchantmentSummary(job)
+        int rank = orderedJobs().indexOf(job);
+        String order = rank < 0 ? "" : "#" + (rank + 1) + " ";
+        String frame = job.framePos == null || BlockPos.ZERO.equals(job.framePos)
+            ? "no frame" : "frame " + job.framePos;
+        return order + (job.enabled ? "[on] " : "[off] ") + job.displayName() + " | " + frame + " | "
+            + planLabel(job) + " " + enchantmentSummary(job)
             + " | in " + containerText(job, "input") + " -> out " + containerText(job, "output")
             + (job.getRenameName().isEmpty() ? " | rename (clear)" : " | rename \"" + job.getRenameName() + "\"");
     }
@@ -963,8 +1094,44 @@ public class AutoEnchantModule extends Module {
     }
 
     /** Every configured job, in command order, including the disabled drafts created by scanning. */
+    /**
+     * Every configured job, ordered by plan priority: framed jobs by frame position (left to right), command-added
+     * jobs last. The order is the preference order, so one item type declaring several target sets always offers its
+     * leftmost template first.
+     */
     public List<AutoEnchantConfig.Enchant> jobs() {
-        return AutoEnchantPlugin.PLUGIN_CONFIG.enchants.values().stream().filter(java.util.Objects::nonNull).toList();
+        return AutoEnchantPlugin.PLUGIN_CONFIG.enchants.values().stream()
+            .filter(java.util.Objects::nonNull)
+            .sorted(JOB_ORDER)
+            .toList();
+    }
+
+    /** Same order, cached: the picker consults it for every inventory slot on every tick. */
+    private List<AutoEnchantConfig.Enchant> orderedJobs() {
+        List<AutoEnchantConfig.Enchant> cached = orderedJobs;
+        if (cached == null) {
+            cached = jobs();
+            orderedJobs = cached;
+        }
+        return cached;
+    }
+
+    /**
+     * The configured jobs with their keys, in plan-priority order.
+     *
+     * <p>Listing them this way answers the question the map order cannot: which of two sword plans runs first. The
+     * key is kept because that is what {@code del}, {@code set} and {@code off} take.
+     */
+    public List<Map.Entry<String, AutoEnchantConfig.Enchant>> jobEntriesByPriority() {
+        List<Map.Entry<String, AutoEnchantConfig.Enchant>> entries = new ArrayList<>();
+        for (Map.Entry<String, AutoEnchantConfig.Enchant> entry : AutoEnchantPlugin.PLUGIN_CONFIG.enchants.entrySet()) {
+            if (entry.getValue() != null) entries.add(entry);
+        }
+        entries.sort(Comparator.comparingInt(entry -> {
+            int at = orderedJobs().indexOf(entry.getValue());
+            return at < 0 ? Integer.MAX_VALUE : at;
+        }));
+        return entries;
     }
 
     /** Jobs the state machine may actually pick up: enabled and complete (item, target set, input and output chest). */
@@ -972,12 +1139,17 @@ public class AutoEnchantModule extends Module {
         return runnableJobs;
     }
 
-    /** The enabled job whose item matches this stack, if any. */
+    /** The enabled job whose item matches this stack, if any. Several plans of an item type resolve to the preferred one. */
     public java.util.Optional<AutoEnchantConfig.Enchant> jobFor(ItemStack item) {
         if (item == null) return java.util.Optional.empty();
         var actual = ItemRegistry.REGISTRY.get(item.getId());
         if (actual == null) return java.util.Optional.empty();
-        for (AutoEnchantConfig.Enchant job : jobs()) {
+        // A running batch owns its pieces: resuming a half-done sword must never hand it to the other sword plan,
+        // whose target set would make the workflow strip the work already paid for.
+        if (batchJob != null && batchJob.enabled && sameItem(batchJob.item, actual)) {
+            return java.util.Optional.of(batchJob);
+        }
+        for (AutoEnchantConfig.Enchant job : orderedJobs()) {
             if (!job.enabled) continue;
             if (sameItem(job.item, actual)) return java.util.Optional.of(job);
         }
@@ -989,11 +1161,28 @@ public class AutoEnchantModule extends Module {
         return configured != null && configured.name().equals(actual.name());
     }
 
-    /** Like {@link #jobFor} but only for jobs the state machine can finish, so a draft is never started. */
+    /**
+     * The job that may take this piece right now: runnable, and not set aside after a book stockout.
+     *
+     * <p>This is where several plans of one item type resolve. They are tried in priority order, so when the preferred
+     * plan is waiting for a book its next-highest template takes the piece instead of the platform standing still - the
+     * whole point of hanging more than one sword template. A recorded batch still owns its pieces, so the preference
+     * only applies between batches, never inside one.
+     */
     public java.util.Optional<AutoEnchantConfig.Enchant> runnableJobFor(ItemStack item) {
-        var match = jobFor(item);
-        if (match.isEmpty()) return match;
-        return runnableJobs.contains(match.get()) ? match : java.util.Optional.empty();
+        if (item == null) return java.util.Optional.empty();
+        var actual = ItemRegistry.REGISTRY.get(item.getId());
+        if (actual == null) return java.util.Optional.empty();
+        if (batchJob != null && batchJob.enabled && sameItem(batchJob.item, actual) && runnableSet.contains(batchJob)) {
+            return java.util.Optional.of(batchJob);
+        }
+        for (AutoEnchantConfig.Enchant job : orderedJobs()) {
+            if (!job.enabled || !sameItem(job.item, actual)) continue;
+            if (!runnableSet.contains(job)) continue;
+            if (jobBlocked(job)) continue;
+            return java.util.Optional.of(job);
+        }
+        return java.util.Optional.empty();
     }
 
     private boolean isContainerBlock(BlockPos pos) {
@@ -1192,14 +1381,22 @@ public class AutoEnchantModule extends Module {
 
     /** Rebuilds the runnable-job cache and explains every enabled job that is not runnable yet. */
     public void revalidateConfig() {
+        // Any change to the job map - scan, add, del, set - lands here, so this is where the priority order and the
+        // membership test the picker uses are rebuilt.
+        orderedJobs = null;
         List<String> problems = new ArrayList<>();
         List<AutoEnchantConfig.Enchant> runnable = new ArrayList<>();
         for (AutoEnchantConfig.Enchant job : jobs()) {
             String issue = jobIssue(job);
             if (issue == null) runnable.add(job);
-            else if (job != null && job.enabled) problems.add(job.displayName() + ": " + issue);
+            // The key, not just the item: two plans of one item type would otherwise report the same line twice.
+            else if (job != null && job.enabled) problems.add(jobKey(job) + " (" + job.displayName() + "): " + issue);
         }
         runnableJobs = List.copyOf(runnable);
+        Set<AutoEnchantConfig.Enchant> runnableLookup =
+            java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        runnableLookup.addAll(runnable);
+        runnableSet = runnableLookup;
         enchantIterator.refresh(runnableJobs);
         configProblems = List.copyOf(problems);
         if (!configProblems.isEmpty()) {
@@ -1378,6 +1575,28 @@ public class AutoEnchantModule extends Module {
             if (dx * dx + dy * dy + dz * dz <= radiusSq) count++;
         }
         return count;
+    }
+
+    /**
+     * True when there is anything worth fighting around the BOT. The idle farm uses this instead of the silverfish
+     * count: the exp spot is a mob farm, and what it holds is the operator's business - KillAura's own target filter
+     * decides what it may hit. Players, the BOT itself and armour stands are not targets.
+     */
+    private boolean mobsNearby() {
+        var player = CACHE.getPlayerCache().getThePlayer();
+        if (player == null) return false;
+        double radiusSq = KILL_WINDOW_RADIUS * KILL_WINDOW_RADIUS;
+        for (Entity entity : CACHE.getEntityCache().getEntities().values()) {
+            if (!(entity instanceof com.zenith.cache.data.entity.EntityLiving living)) continue;
+            if (!living.isAlive()) continue;
+            if (living.getEntityType() == EntityType.ARMOR_STAND) continue;
+            if (living.getEntityType() == EntityType.PLAYER) continue;
+            double dx = living.getX() - player.getX();
+            double dy = living.getY() - player.getY();
+            double dz = living.getZ() - player.getZ();
+            if (dx * dx + dy * dy + dz * dz <= radiusSq) return true;
+        }
+        return false;
     }
 
     /**
@@ -2307,6 +2526,10 @@ public class AutoEnchantModule extends Module {
             }
             if (!windowContentsReady() && System.currentTimeMillis() < windowSettledUntil) return;
         }
+        // The idle farm only exists for as long as the workflow is parked. Every other state either works with the
+        // bag and the chests (where a running aura steals the interaction requests) or farms XP itself, so the aura
+        // is handed back the moment the wait is over.
+        if (idleKillActive && state != State.AWAIT_RESTOCK && state != State.BACKOFF) stopIdleKill();
         try {
             switch (state) {
                 case ENTRYPOINT, NEXT_ENCHANT -> {
@@ -2320,7 +2543,7 @@ public class AutoEnchantModule extends Module {
                 case EVAL_RESTOCK -> evalRestock();
                 case READY_NEXT_ENCHANT -> completeTransaction();
                 case BATCH_NEXT_PIECE -> batchNextPiece();
-                case AWAIT_RESTOCK -> { if (waitForRestockTimer.tick(restockWaitTicks)) state = State.ENTRYPOINT; }
+                case AWAIT_RESTOCK -> tickRestockWait(State.ENTRYPOINT);
                 case RESTOCK_INPUT_GO_TO_CHEST, RESTOCK_ENCHANTED_BOOK_GO_TO_CHEST, GRINDSTONE_GO_TO_CHEST, ENCHANT_INTERACT_WITH_ANVIL, STORE_GO_TO_CHEST, RESTOCK_ANVIL_GO_TO_CHEST, POST_ENCHANT_INPUT_GO_TO, POST_ENCHANT_OVERFLOW_GO_TO -> beginOpen();
                 case RESTOCK_INPUT_WITHDRAW -> handleInputWindow();
                 case RESTOCK_INPUT_TAKE -> takeInput();
@@ -2360,7 +2583,7 @@ public class AutoEnchantModule extends Module {
                 case STORE_AWAIT_DEPOSIT, POST_ENCHANT_INPUT_AWAIT_DEPOSIT, POST_ENCHANT_OVERFLOW_AWAIT_DEPOSIT -> verifyUnloaded();
                 case CLOSE_OUTPUT -> closeOutput();
                 case DROP_ITEM -> dropCurrentItem();
-                case BACKOFF -> { if (waitForRestockTimer.tick(restockWaitTicks)) state = State.READY_NEXT_ENCHANT; }
+                case BACKOFF -> tickRestockWait(State.READY_NEXT_ENCHANT);
                 case WAIT_CLOSE -> waitForClose();
                 case POST_ENCHANT -> beginOutput();
                 case CHECK_ANVIL -> checkAnvil();
@@ -2384,6 +2607,9 @@ public class AutoEnchantModule extends Module {
                 ? "No enabled job - put an equipment frame on the platform (or 'autoEnchant set <item> on'), or run "
                     + "'autoEnchant add <id> <item> <inputChest> <outputChest>'"
                 : "Waiting for a valid job configuration: " + configProblems().getFirst());
+            // Nothing to do is still an idle platform: park instead of re-running this branch every tick, which is
+            // what lets the idle farm keep the mobs down (see maintainIdleKill).
+            idleWait();
             return;
         }
         if (openContainerId() != 0) {
@@ -2467,6 +2693,7 @@ public class AutoEnchantModule extends Module {
         List<BlockPos> chests = inputChests(runnable);
         if (chests.isEmpty()) {
             setWorkflowStatus("Enabled jobs have no reachable input chest");
+            idleWait();
             return;
         }
         // A chest that just proved it has nothing for these jobs is skipped until its cooldown runs out, so the
@@ -2868,8 +3095,11 @@ public class AutoEnchantModule extends Module {
                 reason = "set aside until its enchantment book is back";
             }
             if (reason == null) continue;
-            counts.merge(job.get().displayName(), 1, Integer::sum);
-            reasons.putIfAbsent(job.get().displayName(), reason);
+            // Named by job key: "3 diamond_sword" would hide that the pieces belong to the cheaper plan and the
+            // expensive one is the one waiting for a book.
+            String label = jobKey(job.get());
+            counts.merge(label, 1, Integer::sum);
+            reasons.putIfAbsent(label, reason);
         }
         if (counts.isEmpty()) return "";
         String held = counts.entrySet().stream()
@@ -3768,10 +3998,14 @@ public class AutoEnchantModule extends Module {
     /** True while this job is set aside because its books ran out; the pickup chest is not emptied of its pieces. */
     private boolean jobBlocked(AutoEnchantConfig.Enchant job) {
         if (job == null || job.item == null) return false;
-        Long until = jobStockoutUntil.get(job.item);
+        // The picker asks this for every candidate on every slot; with nothing set aside the answer is free.
+        if (jobStockoutUntil.isEmpty()) return false;
+        // Keyed by the job, not by its item: the second sword plan must keep running while the first one waits for a
+        // book, and blocking by item would take both down together.
+        Long until = jobStockoutUntil.get(jobKey(job));
         if (until == null) return false;
         if (System.currentTimeMillis() < until) return true;
-        jobStockoutUntil.remove(job.item);
+        jobStockoutUntil.remove(jobKey(job));
         return false;
     }
 
@@ -3783,13 +4017,14 @@ public class AutoEnchantModule extends Module {
     private long blockJobForStockout(AutoEnchantConfig.Enchant job) {
         if (job == null || job.item == null) return 0L;
         long now = System.currentTimeMillis();
-        Long until = jobStockoutUntil.get(job.item);
+        String key = jobKey(job);
+        Long until = jobStockoutUntil.get(key);
         // Already set aside by this same stockout: the remaining pieces of the batch must not escalate the wait, or a
         // ten-piece batch would jump straight to the hourly cap on its way out.
         if (until != null && now < until) return until - now;
-        int rounds = jobStockoutRounds.merge(job.item, 1, Integer::sum);
+        int rounds = jobStockoutRounds.merge(key, 1, Integer::sum);
         long backoff = Math.min(JOB_SET_ASIDE_MAX_MS, JOB_SET_ASIDE_MS * (1L << Math.min(4, rounds - 1)));
-        jobStockoutUntil.put(job.item, now + backoff);
+        jobStockoutUntil.put(key, now + backoff);
         return backoff;
     }
 
@@ -3801,8 +4036,8 @@ public class AutoEnchantModule extends Module {
             bookStockoutLooks.remove(key);
         }
         if (job == null || job.item == null) return;
-        jobStockoutUntil.remove(job.item);
-        jobStockoutRounds.remove(job.item);
+        jobStockoutUntil.remove(jobKey(job));
+        jobStockoutRounds.remove(jobKey(job));
     }
 
     /**
@@ -5515,8 +5750,85 @@ public class AutoEnchantModule extends Module {
      */
     private void awaitRestockUntil(long untilMs) {
         long ms = Math.max(50L, untilMs - System.currentTimeMillis());
+        restockDeadlineMs = untilMs;
         restockWaitTicks = Math.max(1L, (ms + 49L) / 50L);
         waitForRestockTimer.reset();
+    }
+
+    /**
+     * One tick of a parked workflow: keeps the wait's own clock and, while nothing else can be done, sends the BOT
+     * into the silverfish farm instead of standing in front of a chest that is not there.
+     *
+     * <p>The deadline is the one recorded by {@link #awaitRestockUntil(long)}, so the time spent fighting is part of
+     * the wait rather than added to it - a missing book chest is still retried at exactly its backoff, and an idle
+     * platform is still re-probed at exactly its interval.
+     */
+    private void tickRestockWait(State resume) {
+        if (restockWaitOver()) {
+            stopIdleKill();
+            restockDeadlineMs = 0;
+            state = resume;
+            return;
+        }
+        maintainIdleKill();
+    }
+
+    /** True once the current restock/idle wait has run out; falls back to the tick budget if no deadline is set. */
+    private boolean restockWaitOver() {
+        if (restockDeadlineMs <= 0) return waitForRestockTimer.tick(restockWaitTicks);
+        return System.currentTimeMillis() >= restockDeadlineMs;
+    }
+
+    /**
+     * Parks the workflow for a second when it has nothing at all to work on: no enabled job, or no reachable pickup
+     * chest. The re-check stays frequent, because a frame or a chest can be put back at any moment, but it is a real
+     * wait instead of a bare return, which is what gives the idle farm something to fight through.
+     */
+    private void idleWait() {
+        awaitRestockUntil(System.currentTimeMillis() + 1_000L);
+        state = State.AWAIT_RESTOCK;
+    }
+
+    /**
+     * Keeps the aura on for the whole wait instead of only for the short kill windows: a parked workflow has no
+     * container work to protect, and a chest that stays missing for half an hour leaves the platform to fill up with
+     * mobs nobody kills. The gate is the same as everywhere else - only the KILL source fights, only at the exp spot,
+     * only while alive, and never behind an open screen (the server drops attacks there).
+     */
+    private void maintainIdleKill() {
+        if (idleKillActive) {
+            if (!idleKillAllowed()) stopIdleKill();
+            return;
+        }
+        if (!idleKillAllowed()) return;
+        // Nothing to fight: stay out of the way and look again on the next tick, when a mob may have spawned.
+        if (!mobsNearby()) return;
+        // An aura the operator switched on stays his business; it is already doing the killing.
+        if (CONFIG.client.extra.killAura.enabled) return;
+        idleKillActive = true;
+        switchKillAura(true);
+        setWorkflowStatus("Idle - killing the mobs at the exp spot for XP until there is work again");
+        info("[trace] idle kill started: workflow parked - farming XP at the exp spot");
+    }
+
+    /** Grounds for an idle fight, mirroring the gates the XP farm and the kill windows use. */
+    private boolean idleKillAllowed() {
+        if (AutoEnchantPlugin.PLUGIN_CONFIG.experienceSource != AutoEnchantConfig.ExperienceSource.KILL) return false;
+        // A running farm owns the aura (and keeps it on): never take it over and never switch it off here.
+        if (xpFarmingActive) return false;
+        if (MODULE.get(KillAura.class) == null) return false;
+        if (openContainerId() != 0) return false;
+        var player = CACHE.getPlayerCache().getThePlayer();
+        if (player == null || !player.isAlive() || player.getHealth() < MIN_HEALTH) return false;
+        return atExpSpot();
+    }
+
+    /** Hands the aura back when the wait is over; only an aura this module switched on is switched off again. */
+    private void stopIdleKill() {
+        if (!idleKillActive) return;
+        idleKillActive = false;
+        if (killAuraOwned && !killAuraUserSetting) switchKillAura(false);
+        info("[trace] idle kill stopped: the workflow runs again");
     }
 
     /** The container-open path of the trip in flight; each chest family owns its own future, as in the trader. */

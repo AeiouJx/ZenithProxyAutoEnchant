@@ -122,6 +122,16 @@ public class AutoEnchantConfig {
         public BlockPos outputChest = BlockPos.ZERO;
 
         /**
+         * The template frame that declares this job.
+         *
+         * <p>It is the job's identity, not its item: one item type can hang several templates with different target
+         * sets (the guide's "all" and "no fire aspect / knockback" sword variants, for instance), and each one is a
+         * job of its own. The frame's position also orders them - lower x first, so the leftmost template is the
+         * preferred plan. {@link BlockPos#ZERO} marks a job added by command, which sorts after every framed job.
+         */
+        public BlockPos framePos = BlockPos.ZERO;
+
+        /**
          * Text written into the anvil's name field, exactly like a player typing in the "Repair & Name" box:
          * an empty string clears an existing name, any other value renames the item, and a value equal to the
          * item's current name changes nothing (and costs nothing).
@@ -167,7 +177,7 @@ final class AutoEnchantConfigSerializer implements ConfigSerializer {
     private static final List<String> ROOT_POSITIONS = List.of("ExpFarmSpot", "grindstone", "anvil", "anvilChest");
     /** Position fields of one enchant entry. */
     private static final List<String> ENCHANT_POSITIONS =
-        List.of("inputItemChest", "outputChest");
+        List.of("inputItemChest", "outputChest", "framePos");
     /** Legacy job lists, migrated into the keyed {@code enchants} map. */
     private static final List<String> LEGACY_JOB_LISTS = List.of("jobs", "targets");
 
