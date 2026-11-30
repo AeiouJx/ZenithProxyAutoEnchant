@@ -133,6 +133,12 @@ public class AutoEnchantModule extends Module {
     private final Map<String, List<BlockPos>> stations = new LinkedHashMap<>();
     private final List<Marker> markers = new ArrayList<>();
     private final List<JobFrame> jobFrames = new ArrayList<>();
+    /**
+     * Enchantments whose book frame the last scan saw. A frame is the authoritative declaration of where its books
+     * are kept, so {@link #learnBookChest(BlockPos)} only fills in bindings for enchantments without a frame (a frame
+     * taken down, a scan that missed it) and never overrides a frame that is right there.
+     */
+    private volatile Set<String> framedBookEnchantments = Set.of();
     /** Set after the one scan the module performs itself; every later scan is the scan command. */
     private boolean scanDone;
     private volatile String status = "Not scanned";
@@ -783,15 +789,15 @@ public class AutoEnchantModule extends Module {
      * {@code overflowChestPos} from an older config is dropped by {@code AutoEnchantConfigSerializer} so a job cannot
      * keep sending pieces to a chest that is no longer scanned.
      *
-     * <p>A book frame is the switch for that enchantment's chest in the same way a template frame is the switch for its
-     * job: when it is taken down (or its spot is reused for another enchantment) the stored coordinate must go with it.
-     * Leaving it behind is worse than having no binding, because the job looks runnable, walks to a chest that now
-     * holds a different book and - after five empty looks - evacuates its whole untouched batch into the deposit chest.
+     * <p>Book bindings are not removed when their frame disappears: a chest is often refilled with a different book
+     * while the frame stays where it was (or is replaced), and the old coordinate is the only hint that leads the bot
+     * back to that chest. {@link #learnBookChest(BlockPos)} corrects the map from the books actually found inside the
+     * chest, so the frame keeps declaring a location while the contents decide which enchantment it belongs to.
      */
     private boolean applyMarkerBindings(List<Marker> foundMarkers, boolean platformVisible) {
         AutoEnchantConfig config = AutoEnchantPlugin.PLUGIN_CONFIG;
         boolean changed = false;
-        Set<String> boundBooks = new java.util.LinkedHashSet<>();
+        Set<String> framedBooks = new java.util.LinkedHashSet<>();
         for (Marker marker : foundMarkers) {
             BlockPos pos = marker.containerPos();
             if (pos == null) continue;
@@ -817,24 +823,13 @@ public class AutoEnchantModule extends Module {
                 if (!pos.equals(config.anvilChest)) { config.anvilChest = pos; changed = true; }
             } else if (role.startsWith("book:")) {
                 String id = role.substring("book:".length());
-                boundBooks.add(id);
+                framedBooks.add(id);
                 if (!pos.equals(config.enchantBook.get(id))) { config.enchantBook.put(id, pos); changed = true; }
             }
         }
-        // Only trusted when this scan actually saw frames, and only for chests inside a loaded chunk: a scan from
-        // somewhere else, or a platform whose book wall is still loading, must not unbind books it did not look at.
-        if (platformVisible) {
-            var stale = config.enchantBook.entrySet().iterator();
-            while (stale.hasNext()) {
-                Map.Entry<String, BlockPos> entry = stale.next();
-                if (boundBooks.contains(entry.getKey())) continue;
-                BlockPos chest = entry.getValue();
-                if (chest != null && !World.isChunkLoadedBlockPos(chest.x(), chest.z())) continue;
-                stale.remove();
-                changed = true;
-                trace("marker sync: dropped the stale book chest binding for {} at {}", entry.getKey(), chest);
-            }
-        }
+        // A scan that saw frames on the platform also saw the whole book wall, so its list is the complete set of
+        // enchantments a frame currently speaks for. A scan from somewhere else must not clear it.
+        if (platformVisible) framedBookEnchantments = framedBooks;
         if (changed) {
             com.zenith.Globals.saveConfigAsync();
             revalidateConfig();
@@ -2471,18 +2466,11 @@ public class AutoEnchantModule extends Module {
     /** Empty looks per book type in this stockout, keyed by {@code id|level}; cleared when the book arrives. */
     private final Map<String, Integer> bookStockoutLooks = new HashMap<>();
     /**
-     * Slots that a stockout evacuation carries out in one trip: every piece of the abandoned batch, finished or not.
-     * Unloading them one at a time cost a walk to the chest per piece; leaving the untouched ones in the bag only
-     * filled it with a job that cannot run.
+     * Slots that a stockout evacuation carries to the deposit chest in one trip: every piece of the abandoned batch,
+     * finished or not. Unloading them one at a time cost a walk to the chest per piece; leaving the untouched ones in
+     * the bag only filled it with a job that cannot run.
      */
     private List<Integer> evacuationSlots = List.of();
-    /**
-     * Whether this evacuation goes back to the pickup chest instead of the deposit chest. A batch whose book ran out
-     * before a single merge happened is not a half-done piece: it is exactly what the operator put into the pickup
-     * chest, so it belongs back there. Depositing blanks mixed them into the finished-product chest, where the next
-     * cycle never looks, and made an untouched stack look like a failed one.
-     */
-    private boolean evacuationToInput;
     /**
      * Jobs that just had a batch evacuated, and how many times in a row. A blocked job is not fetched from the pickup
      * chest until its mark expires, which is what actually lets another item type run; the wait doubles on every
@@ -4165,21 +4153,14 @@ public class AutoEnchantModule extends Module {
         // of that job is picked up, so both expire together and the platform simply comes back to it later.
         bookStockoutUntil.put(key, System.currentTimeMillis() + blocked);
         evacuationSlots = batchEvacuationSlots(job);
-        // A batch that never got its first merge is exactly what the pickup chest handed out. Sending those pieces to
-        // the deposit chest mixes untouched blanks into the finished-product pile, where nothing will ever work on
-        // them again; returning them keeps them where the operator restocked them and lets the next attempt pick them
-        // up after the set-aside.
-        evacuationToInput = !evacuationSlots.isEmpty() && batchUntouched(evacuationSlots)
-            && containerPosition(job, "input").isPresent();
         int pieces = Math.max(1, evacuationSlots.size());
         String waited = alreadyMarked ? "is still out of stock"
             : "was empty " + looks + " times in a row";
         String jobName = job == null ? "the job" : job.displayName();
-        String destination = evacuationToInput ? "the pickup chest" : "the deposit chest";
-        trace("book {} {} {}; unloading {} piece(s) of {} to {} so the platform can take another job",
-            book.id(), book.level(), waited, pieces, jobName, destination);
-        warn("Auto-enchant: book {} {} {} - the {} piece(s) of {} go to {} and the platform moves on to the next job "
-            + "(that job is set aside for {})", book.id(), book.level(), waited, pieces, jobName, destination,
+        trace("book {} {} {}; unloading {} piece(s) of {} to the deposit chest so the platform can take another job",
+            book.id(), book.level(), waited, pieces, jobName);
+        warn("Auto-enchant: book {} {} {} - the {} piece(s) of {} go to the deposit chest and the platform moves on to "
+            + "the next job (that job is set aside for {})", book.id(), book.level(), waited, pieces, jobName,
             waitText(blocked));
         failureReason = "book " + book.id() + " " + book.level() + " out of stock";
         setWorkflowStatus("Book " + book.id() + " " + book.level() + " out of stock; unloading the batch");
@@ -4201,8 +4182,6 @@ public class AutoEnchantModule extends Module {
         long blocked = blockJobForStockout(job);
         batchAbandoned = batchJob != null;
         evacuationSlots = batchEvacuationSlots(job);
-        // The pickup chest is gone, so it cannot take anything back: this evacuation always leaves through the deposit.
-        evacuationToInput = false;
         if (evacuationSlots.isEmpty()) {
             // Nothing of this job is carried, so there is nothing to deposit and a trip would only fail on a chest
             // that is not there. The job is still set aside, which is what stops the next cycle from walking back.
@@ -4237,17 +4216,6 @@ public class AutoEnchantModule extends Module {
             slots.add(slot);
         }
         return slots;
-    }
-
-    /** True when none of these pieces carries an enchantment or a name yet: the batch has not been worked on. */
-    private boolean batchUntouched(List<Integer> slots) {
-        for (int slot : slots) {
-            ItemStack stack = playerItem(slot);
-            if (stack == null) continue;
-            if (!catalog().enchantments(stack).isEmpty()) return false;
-            if (!catalog().customName(stack).isEmpty()) return false;
-        }
-        return true;
     }
 
     /**
@@ -4546,8 +4514,54 @@ public class AutoEnchantModule extends Module {
         return count;
     }
 
+    /**
+     * Corrects the book chest map from what an opened chest actually contains.
+     *
+     * <p>A frame can be reused, moved, or missed by a scan while the chest behind it keeps a coordinate from an
+     * earlier layout; only the open window can tell which books really live there. Every single-enchant book found in
+     * the chest binds that enchantment to this position, so a chest that used to hold feather_falling and now holds
+     * silk_touch teaches silk_touch where its books are. Nothing is unbound: a frame that is temporarily gone must not
+     * make its job unrunnable, and the next scan (or another visit) simply writes the coordinate it finds.
+     * Enchantments whose frame the last scan saw are left alone - their frame is the better declaration.
+     */
+    private void learnBookChest(BlockPos chest) {
+        if (chest == null) return;
+        Map<String, Integer> held = bookChestContents();
+        if (held.isEmpty()) return;
+        AutoEnchantConfig config = AutoEnchantPlugin.PLUGIN_CONFIG;
+        boolean changed = false;
+        for (var entry : held.entrySet()) {
+            String id = entry.getKey();
+            if (framedBookEnchantments.contains(id)) continue;
+            BlockPos previous = config.enchantBook.get(id);
+            if (chest.equals(previous)) continue;
+            config.enchantBook.put(id, chest);
+            changed = true;
+            trace("book chest at {} holds {} {}; moving its binding here (was {})",
+                chest, id, entry.getValue(), previous);
+        }
+        if (changed) {
+            com.zenith.Globals.saveConfigAsync();
+            revalidateConfig();
+        }
+    }
+
+    /** Single-enchant books inside the open chest, short id to the highest level found. */
+    private Map<String, Integer> bookChestContents() {
+        Map<String, Integer> held = new LinkedHashMap<>();
+        for (int slot = 0; slot < topSlots(); slot++) {
+            ItemStack stack = openContainer().getItemStack(slot);
+            if (stack == null || stack.getId() != ItemRegistry.ENCHANTED_BOOK.id()) continue;
+            Map<String, Integer> stored = readEnchants(stack, true);
+            if (stored.size() != 1) continue;
+            stored.forEach((id, level) -> held.merge(EnchantPresetCatalog.shortId(id), level, Math::max));
+        }
+        return held;
+    }
+
     private void handleBookWindow() {
         if (!isStorageWindow()) { fail("Book marker position did not open a storage container"); return; }
+        learnBookChest(openingPosition);
         BookFetch fetch = fetchIndex < fetchQueue.size() ? fetchQueue.get(fetchIndex) : null;
         EnchantPresetCatalog.Enchant required = fetch != null ? fetch.book() : books.get(bookIndex);
         int want = fetch != null ? fetch.want() : 1;
@@ -4560,7 +4574,9 @@ public class AutoEnchantModule extends Module {
             // counter and no back-off.
             fetchEmpty.add(required);
             fetchIndex++;
-            trace("book chest at {} holds no {} {}; campaign skips it", openingPosition, required.id(), required.level());
+            Map<String, Integer> held = bookChestContents();
+            trace("book chest at {} holds no {} {}; campaign skips it{}", openingPosition, required.id(),
+                required.level(), held.isEmpty() ? "" : " (it holds " + describeEnchants(held) + ")");
             state = State.RESTOCK_ENCHANTED_BOOK_CLOSE;
             return;
         }
@@ -5338,7 +5354,6 @@ public class AutoEnchantModule extends Module {
             if (!evacuationSlots.isEmpty()) {
                 trace("stockout evacuation: {} piece(s) of the batch left the bag in one trip", depositSlots.size());
                 evacuationSlots = List.of();
-                evacuationToInput = false;
             }
             state = State.CLOSE_OUTPUT;
             return;
@@ -5354,14 +5369,6 @@ public class AutoEnchantModule extends Module {
             return;
         }
         if (flushing) { flushBlocked("the output container is full"); return; }
-        if (evacuationToInput) {
-            // The pickup chest did not take the untouched batch back (for example it was filled up by hand meanwhile).
-            // The pieces must still leave the bag, so the second attempt uses the deposit chest instead of looping on
-            // a full pickup chest forever.
-            evacuationToInput = false;
-            reenter(State.POST_ENCHANT, "The pickup chest did not take the untouched batch back; using the deposit chest");
-            return;
-        }
         // A full unload container is a supply problem, not a failed enchant: never drop the piece, never burn a
         // transient retry on it. The window is closed and the unload branch is entered again on the next tick.
         reenter(State.POST_ENCHANT, "Unload container for job " + target.displayName() + " is full");
@@ -5442,13 +5449,7 @@ public class AutoEnchantModule extends Module {
         // the job's output chest, because finished and half-done pieces share one container.
         State goTo;
         String role;
-        if (evacuationToInput) {
-            // The abandoned batch never got its first merge, so these are the operator's untouched blanks: they go back
-            // to the pickup chest they came from, not into the finished-product chest. The job is set aside, so the
-            // same empty book chest cannot pull them straight back out.
-            goTo = State.POST_ENCHANT_INPUT_GO_TO;
-            role = "input";
-        } else if (failureReason == null || stockoutEvacuation) {
+        if (failureReason == null || stockoutEvacuation) {
             // A stockout evacuation is a half-done piece, not a failed one, but it still has to leave through the
             // deposit chest: the pickup chest would hand it back to the same empty book chest on the next cycle.
             goTo = State.STORE_GO_TO_CHEST;
@@ -7165,7 +7166,6 @@ public class AutoEnchantModule extends Module {
         stockoutEvacuation = false;
         returnSlots = List.of();
         evacuationSlots = List.of();
-        evacuationToInput = false;
         batchUnload = false;
         depositSlots = List.of();
         depositRetries = 0;
