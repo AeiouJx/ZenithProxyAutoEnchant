@@ -5009,6 +5009,14 @@ public class AutoEnchantModule extends Module {
         // Not enough levels yet is a waiting condition, not a failure: the item keeps its progress and is resumed
         // once XP farming can start again (or a later cycle tries again).
         if (consumeXpInterruption()) { keepAndRetry("XP farming is unavailable right now"); return; }
+        // A GUI stops both halves of the wait: the farm refuses to start behind a screen, and the server drops
+        // attacks while one is open, so the BOT would stand at the anvil doing nothing. No path may park here with a
+        // window open; close it and come straight back.
+        if (openContainerId() != 0) {
+            trace("[trace] waiting for XP with a window still open: closing it before farming");
+            closeContainer(State.WAIT_XP);
+            return;
+        }
         // waitingCost is 0 when the gate was entered from the plan instead of from an anvil window; the rest of the
         // piece's plan is then the number to farm for, exactly as the anvil-window path budgets it.
         int cost = waitingCost > 0 ? waitingCost : refillBudget(plannedCostOf(operationIndex));
@@ -6089,7 +6097,11 @@ public class AutoEnchantModule extends Module {
             int budget = refillBudget(0);
             if (budget > 0) waitingCost = budget;
             if (budget > 0 && !ensureXpForCost(budget)) {
-                state = State.WAIT_XP;
+                // This check is reached from NEXT_BOOK, which may run with the anvil still open from the previous
+                // merge. ensureXpForCost refuses to farm behind an open screen (the server drops attacks there), so
+                // parking in WAIT_XP as it is would wait for a level that can never arrive. CLOSE_FOR_XP closes the
+                // window and only then parks, which is the same route the in-window gates take.
+                state = State.CLOSE_FOR_XP;
                 return;
             }
             state = State.ENCHANT_INTERACT_WITH_ANVIL;
