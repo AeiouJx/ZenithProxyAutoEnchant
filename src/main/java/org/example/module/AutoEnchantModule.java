@@ -55,6 +55,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -783,10 +784,11 @@ public class AutoEnchantModule extends Module {
      * {@code overflowChestPos} from an older config is dropped by {@code AutoEnchantConfigSerializer} so a job cannot
      * keep sending pieces to a chest that is no longer scanned.
      *
-     * <p>Book bindings are not removed when their frame disappears: a chest is often refilled with a different book
-     * while the frame stays where it was (or is replaced), and the old coordinate is the only hint that leads the bot
-     * back to that chest. {@link #learnBookChest(BlockPos)} adds the books actually found inside a chest, so the map
-     * becomes many-to-many: one chest can serve several enchantments and one enchantment can be stocked in several
+     * <p>The scan itself never deletes a book binding: a chest is often refilled while its frame is moved or missed by
+     * a scan, and the stored coordinate is the only hint that leads the bot back to it. The contents decide instead:
+     * every opened book chest is reconciled by {@link #learnBookChest(BlockPos)} - the books actually inside are bound
+     * to it, and a binding is dropped only when the chest still has books and the enchantment is not among them. The
+     * map is many-to-many: one chest can serve several enchantments and one enchantment can be stocked in several
      * chests. Frame-declared chests keep the front of each list, ordered left to right like the template frames, and
      * learned chests follow them.
      */
@@ -1140,7 +1142,7 @@ public class AutoEnchantModule extends Module {
     private java.util.Optional<BlockPos> currentBookChest(EnchantPresetCatalog.Enchant book) {
         List<BlockPos> chests = bookChestCandidates(book.id());
         if (chests.isEmpty()) return java.util.Optional.empty();
-        return java.util.Optional.of(chests.get(Math.floorMod(bookChestCursor.getOrDefault(book.id(), 0), chests.size())));
+        return java.util.Optional.of(chests.get(Math.floorMod(bookChestCursor.getOrDefault(EnchantPresetCatalog.shortId(book.id()), 0), chests.size())));
     }
 
     /**
@@ -1151,12 +1153,12 @@ public class AutoEnchantModule extends Module {
      */
     private boolean advanceBookChest(EnchantPresetCatalog.Enchant book) {
         List<BlockPos> chests = bookChestCandidates(book.id());
-        int index = Math.floorMod(bookChestCursor.getOrDefault(book.id(), 0), Math.max(1, chests.size()));
+        int index = Math.floorMod(bookChestCursor.getOrDefault(EnchantPresetCatalog.shortId(book.id()), 0), Math.max(1, chests.size()));
         if (chests.isEmpty() || index + 1 >= chests.size()) {
-            bookChestCursor.remove(book.id());
+            bookChestCursor.remove(EnchantPresetCatalog.shortId(book.id()));
             return false;
         }
-        bookChestCursor.put(book.id(), index + 1);
+        bookChestCursor.put(EnchantPresetCatalog.shortId(book.id()), index + 1);
         return true;
     }
 
@@ -2520,6 +2522,13 @@ public class AutoEnchantModule extends Module {
      * to the next one before the type is called empty; finishing the list returns the cursor to the first chest.
      */
     private final Map<String, Integer> bookChestCursor = new HashMap<>();
+    /**
+     * Book types this bot itself emptied from a chest, keyed by {@code "x,y,z|id"}. When that chest is opened again and
+     * the book is missing, the absence is explained by our own withdrawal, so the binding is kept for the restock - a
+     * multi-book chest must not lose a type just because the bot took the last copy. A chest refilled by hand with other
+     * books has no such mark, so its stale binding is dropped.
+     */
+    private final Set<String> bookChestDrainedByBot = new HashSet<>();
     /**
      * Slots that a stockout evacuation carries to the deposit chest in one trip: every piece of the abandoned batch,
      * finished or not. Unloading them one at a time cost a walk to the chest per piece; leaving the untouched ones in
@@ -4069,7 +4078,7 @@ public class AutoEnchantModule extends Module {
         // only moves when the cursor is back at the first chest: otherwise walking from chest one to chest two would
         // burn a look per chest instead of per round.
         if (fetchEmpty.contains(book)) {
-            int cursor = bookChestCursor.getOrDefault(book.id(), 0);
+            int cursor = bookChestCursor.getOrDefault(EnchantPresetCatalog.shortId(book.id()), 0);
             var emptyChest = currentBookChest(book);
             if (emptyChest.isPresent()) openingPosition = emptyChest.get();
             if (cursor == 0 && bookOutOfStock(book, book.id() + " " + book.level()
@@ -4582,14 +4591,19 @@ public class AutoEnchantModule extends Module {
     }
 
     /**
-     * Adds what an opened chest actually contains to the book chest map.
+     * Brings an opened chest's bindings in line with what it actually contains.
      *
-     * <p>A frame can be reused, moved, or missed by a scan while the chest behind it keeps a coordinate from an
-     * earlier layout; only the open window can tell which books really live there. Every single-enchant book found in
-     * the chest is registered for its enchantment, so a chest that holds feather_falling and silk_touch serves both,
-     * and a chest that used to hold feather_falling and now holds silk_touch still teaches silk_touch where its books
-     * are. Chests are only added, never removed, and appended behind the frame-declared ones so an explicit frame
-     * keeps priority.
+     * <p>A frame can keep showing its old book after the chest was emptied by hand and refilled with a different book
+     * for another piece, so the frame is only a hint. The open window is the truth: every single-enchant book inside is
+     * bound to this chest, and the chest is detached from every enchantment that is not inside. That is what keeps the
+     * map useful after a manual swap instead of retrying a chest that no longer serves the book.
+     *
+     * <p>Two cases keep the old bindings on purpose:
+     * <ul>
+     *   <li>the chest holds no enchanted book at all - the bot may have just taken the last copy, and an empty chest
+     *       must stay bound so it is checked again after the next restock;</li>
+     *   <li>the chest holds a merged book - its parts cannot be attributed safely, so nothing is detached.</li>
+     * </ul>
      */
     private void learnBookChest(BlockPos chest) {
         if (chest == null) return;
@@ -4599,16 +4613,68 @@ public class AutoEnchantModule extends Module {
         boolean changed = false;
         for (var entry : held.entrySet()) {
             String id = entry.getKey();
+            // The book is back in the chest: any note about the bot draining it is history.
+            bookChestDrainedByBot.remove(bookChestKey(chest, id));
             List<BlockPos> chests = config.enchantBook.computeIfAbsent(id, key -> new ArrayList<>());
             if (chests.contains(chest)) continue;
             chests.add(chest);
             changed = true;
             trace("book chest at {} holds {} {}; adding it as a source for that book", chest, id, entry.getValue());
         }
+        if (!bookChestHasMergedBooks()) {
+            for (String id : List.copyOf(config.enchantBook.keySet())) {
+                if (held.containsKey(id)) continue;
+                List<BlockPos> chests = config.enchantBook.get(id);
+                int index = chests == null ? -1 : chests.indexOf(chest);
+                if (index < 0) continue;
+                if (bookChestDrainedByBot.remove(bookChestKey(chest, id))) {
+                    // The bot took the last copy in an earlier visit; the chest is not repurposed, it is just waiting
+                    // for a restock.
+                    trace("book chest at {} is missing {} because this bot emptied it; keeping the binding",
+                        chest, id);
+                    continue;
+                }
+                chests.remove(index);
+                // The chest left this list. When it sat behind the cursor, move the cursor back with it; when it was
+                // the current chest, the cursor now names the chest that took its place (or the list is gone).
+                Integer cursor = bookChestCursor.get(id);
+                if (cursor != null && cursor > index) bookChestCursor.put(id, cursor - 1);
+                if (chests.isEmpty()) {
+                    config.enchantBook.remove(id);
+                    bookChestCursor.remove(id);
+                }
+                changed = true;
+                trace("book chest at {} no longer holds {}; dropping that binding", chest, id);
+            }
+        }
         if (changed) {
             com.zenith.Globals.saveConfigAsync();
             revalidateConfig();
         }
+    }
+
+    /** True when the open chest holds a book with several enchantments: the contents cannot be split per book. */
+    private boolean bookChestHasMergedBooks() {
+        for (int slot = 0; slot < topSlots(); slot++) {
+            ItemStack stack = openContainer().getItemStack(slot);
+            if (stack == null || stack.getId() != ItemRegistry.ENCHANTED_BOOK.id()) continue;
+            if (readEnchants(stack, true).size() > 1) return true;
+        }
+        return false;
+    }
+
+    /** Key for the drain note: chest coordinates plus the short enchantment id, matching the config keys. */
+    private String bookChestKey(BlockPos chest, String id) {
+        return chest.x() + "," + chest.y() + "," + chest.z() + "|" + EnchantPresetCatalog.shortId(id);
+    }
+
+    /** Copies of one book the open chest shows, without the {@code want} cap of the withdrawal list. */
+    private int countChestBooks(EnchantPresetCatalog.Enchant book) {
+        int count = 0;
+        for (int slot = 0; slot < topSlots(); slot++) {
+            if (matchesBook(openContainer().getItemStack(slot), book)) count++;
+        }
+        return count;
     }
 
     /** Single-enchant books inside the open chest, short id to the highest level found. */
@@ -4635,6 +4701,15 @@ public class AutoEnchantModule extends Module {
             if (matchesBook(openContainer().getItemStack(slot), required)) slots.add(slot);
         }
         if (slots.isEmpty()) {
+            // Contents are authoritative: learnBookChest may have just detached this chest from the type because it now
+            // holds other books. The cursor already names the chest that took its place (or the list is empty), so
+            // advancing here would skip the next source. Re-resolve the chest through NEXT_BOOK instead.
+            if (!bookChestCandidates(required.id()).contains(openingPosition)) {
+                trace("book chest at {} holds no {} {}; it was repurposed and is no longer a source",
+                    openingPosition, required.id(), required.level());
+                state = State.RESTOCK_ENCHANTED_BOOK_CLOSE;
+                return;
+            }
             // The same enchantment may be stocked in several chests: an empty one falls through to the next before
             // the type is called empty, so one book chest does not hide a copy that sits in another.
             if (advanceBookChest(required)) {
@@ -4656,6 +4731,10 @@ public class AutoEnchantModule extends Module {
         // Never take more than the bag can hold: the batch is bounded by free slots as well as by the type's deficit.
         int budget = Math.max(1, freeInventorySlots());
         List<Integer> take = slots.subList(0, Math.min(slots.size(), Math.min(want, budget)));
+        // If this withdraw takes every matching copy, note that the next visit's empty chest is our own doing. A
+        // multi-book chest keeps its binding for a restock instead of looking repurposed.
+        String drainKey = bookChestKey(openingPosition, required.id());
+        if (take.size() >= countChestBooks(required)) bookChestDrainedByBot.add(drainKey);
         fetchBefore = countBooks(required);
         sourceSlot = take.get(0);
         List<com.zenith.feature.inventory.actions.InventoryAction> actions = new ArrayList<>();
@@ -4684,7 +4763,7 @@ public class AutoEnchantModule extends Module {
                 state = State.RESTOCK_ENCHANTED_BOOK_CLOSE;
                 return;
             }
-            bookChestCursor.remove(book.id());
+            bookChestCursor.remove(EnchantPresetCatalog.shortId(book.id()));
             fetchIndex++;
             state = State.RESTOCK_ENCHANTED_BOOK_CLOSE;
             return;
