@@ -2,6 +2,7 @@ package org.example;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -13,6 +14,7 @@ import it.unimi.dsi.fastutil.objects.Object2IntLinkedOpenHashMap;
 
 import java.io.Reader;
 import java.io.Writer;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 
@@ -112,7 +114,15 @@ public class AutoEnchantConfig {
         EXP
     }
 
-    public LinkedHashMap<String, BlockPos> enchantBook = new LinkedHashMap<>();
+    /**
+     * Enchantment id -> book chests, in the order they are tried.
+     *
+     * <p>Many-to-many on purpose: one chest may hold several enchantments (a shulker with all the book types), and one
+     * enchantment may be stocked in several chests (a main chest plus a backup). The first entry is the preferred
+     * source; a chest that holds no copy falls through to the next one, and the whole list is kept even when every
+     * chest is out of stock, so the books are looked for again once they are restocked.
+     */
+    public LinkedHashMap<String, List<BlockPos>> enchantBook = new LinkedHashMap<>();
     public LinkedHashMap<String, Enchant> enchants = new LinkedHashMap<>();
 
     public static class Enchant {
@@ -228,15 +238,21 @@ final class AutoEnchantConfigSerializer implements ConfigSerializer {
 
         JsonObject books = root.getAsJsonObject("enchantBook");
         if (books != null) {
+            // A single {"x":..} object (and the older "x,y,z" string) becomes a one-element array: the map is
+            // many-to-many now, so every enchantment always stores its chests as a list, in try order.
             JsonObject normalizedBooks = new JsonObject();
             for (String key : List.copyOf(books.keySet())) {
+                List<BlockPos> positions = new ArrayList<>();
                 JsonElement value = books.get(key);
-                if (isLegacyString(value)) {
-                    BlockPos pos = toPos(value);
-                    if (pos == null) continue;
-                    value = toJson(pos);
+                if (value != null && value.isJsonArray()) {
+                    for (JsonElement element : value.getAsJsonArray()) addBookPosition(positions, element);
+                } else {
+                    addBookPosition(positions, value);
                 }
-                normalizedBooks.add(bookKey(key), value);
+                if (positions.isEmpty()) continue;
+                JsonArray array = new JsonArray();
+                for (BlockPos pos : positions) array.add(toJson(pos));
+                normalizedBooks.add(bookKey(key), array);
             }
             root.add("enchantBook", normalizedBooks);
         }
@@ -311,6 +327,27 @@ final class AutoEnchantConfigSerializer implements ConfigSerializer {
         root.remove("grindstoneThreshold");
         root.remove("retryLimit");
         root.remove("maxRecoveryAttempts");
+    }
+
+    /** One stored book position: the old {@code "x,y,z"} string or a {@code {"x":..}} object. Duplicates are dropped. */
+    private void addBookPosition(List<BlockPos> positions, JsonElement element) {
+        if (element == null) return;
+        BlockPos pos = null;
+        if (isLegacyString(element)) {
+            pos = toPos(element);
+        } else if (element.isJsonObject()) {
+            JsonObject object = element.getAsJsonObject();
+            if (object.has("x") && object.has("y") && object.has("z")) {
+                try {
+                    pos = new BlockPos(object.get("x").getAsInt(), object.get("y").getAsInt(),
+                        object.get("z").getAsInt());
+                } catch (RuntimeException ignored) {
+                    pos = null;
+                }
+            }
+        }
+        if (pos == null || positions.contains(pos)) return;
+        positions.add(pos);
     }
 
     /**
