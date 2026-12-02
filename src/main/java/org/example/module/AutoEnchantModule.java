@@ -1138,28 +1138,64 @@ public class AutoEnchantModule extends Module {
         return chests;
     }
 
+    /**
+     * The order a missing book is looked for: its own bound chests first, then every other chest that is bound to some
+     * book. The frame is only a hint; a chest refilled by hand may hold the book this enchantment needs even though the
+     * frame above it still shows another type. {@link #learnBookChest(BlockPos)} rebinds whatever the window really
+     * holds, so the sweep is what lets the map follow the contents instead of the stale frames.
+     */
+    private List<BlockPos> bookChestSearchOrder(String enchantment) {
+        List<BlockPos> chests = new ArrayList<>(bookChestCandidates(enchantment));
+        for (List<BlockPos> bound : AutoEnchantPlugin.PLUGIN_CONFIG.enchantBook.values()) {
+            if (bound == null) continue;
+            for (BlockPos pos : bound) {
+                if (pos == null || BlockPos.ZERO.equals(pos) || chests.contains(pos)) continue;
+                chests.add(pos);
+            }
+        }
+        return chests;
+    }
+
     /** The chest currently being tried for this book: the cursor makes an empty chest fall through to the next. */
     private java.util.Optional<BlockPos> currentBookChest(EnchantPresetCatalog.Enchant book) {
-        List<BlockPos> chests = bookChestCandidates(book.id());
+        String id = EnchantPresetCatalog.shortId(book.id());
+        List<BlockPos> chests = bookChestSearchOrder(id);
         if (chests.isEmpty()) return java.util.Optional.empty();
-        return java.util.Optional.of(chests.get(Math.floorMod(bookChestCursor.getOrDefault(EnchantPresetCatalog.shortId(book.id()), 0), chests.size())));
+        int start = Math.floorMod(bookChestCursor.getOrDefault(id, 0), chests.size());
+        Set<BlockPos> probed = bookChestProbed.get(id);
+        for (int step = 0; step < chests.size(); step++) {
+            BlockPos pos = chests.get((start + step) % chests.size());
+            if (probed == null || !probed.contains(pos)) return java.util.Optional.of(pos);
+        }
+        return java.util.Optional.empty();
     }
 
     /**
-     * Moves this book to the next bound chest.
+     * Moves this book to the next chest in the search order.
      *
-     * @return true when there is another chest to try in this round; false when the list was exhausted, in which case
-     *         the cursor returns to the first chest so the next round starts over
+     * @return true when there is another chest to try in this round; false when every known chest was opened for this
+     *         book without it, in which case the probe set is cleared so the next round starts over
      */
     private boolean advanceBookChest(EnchantPresetCatalog.Enchant book) {
-        List<BlockPos> chests = bookChestCandidates(book.id());
-        int index = Math.floorMod(bookChestCursor.getOrDefault(EnchantPresetCatalog.shortId(book.id()), 0), Math.max(1, chests.size()));
-        if (chests.isEmpty() || index + 1 >= chests.size()) {
-            bookChestCursor.remove(EnchantPresetCatalog.shortId(book.id()));
-            return false;
+        String id = EnchantPresetCatalog.shortId(book.id());
+        List<BlockPos> chests = bookChestSearchOrder(id);
+        if (chests.isEmpty()) return false;
+        int cursor = Math.floorMod(bookChestCursor.getOrDefault(id, 0), chests.size());
+        Set<BlockPos> probed = bookChestProbed.computeIfAbsent(id, key -> new HashSet<>());
+        // The chest that was just opened is the one to skip, even when learnBookChest changed the list under us.
+        BlockPos tried = openingPosition != null ? openingPosition : chests.get(cursor);
+        probed.add(tried);
+        int start = chests.indexOf(tried);
+        if (start < 0) start = cursor;
+        for (int step = 1; step <= chests.size(); step++) {
+            int index = (start + step) % chests.size();
+            if (probed.contains(chests.get(index))) continue;
+            bookChestCursor.put(id, index);
+            return true;
         }
-        bookChestCursor.put(EnchantPresetCatalog.shortId(book.id()), index + 1);
-        return true;
+        bookChestProbed.remove(id);
+        bookChestCursor.remove(id);
+        return false;
     }
 
     /** Every configured job, in command order, including the disabled drafts created by scanning. */
@@ -1242,7 +1278,10 @@ public class AutoEnchantModule extends Module {
         if (item == null) return java.util.Optional.empty();
         var actual = ItemRegistry.REGISTRY.get(item.getId());
         if (actual == null) return java.util.Optional.empty();
-        if (batchJob != null && batchJob.enabled && sameItem(batchJob.item, actual) && runnableSet.contains(batchJob)) {
+        // A recorded batch keeps its pieces even when a book binding was just dropped by learnBookChest: the sweep
+        // may find that book in another chest and make the job runnable again, and the pieces already paid for must
+        // not lose their job in the meantime (the stockout evacuation needs them too).
+        if (batchJob != null && batchJob.enabled && sameItem(batchJob.item, actual)) {
             return java.util.Optional.of(batchJob);
         }
         for (AutoEnchantConfig.Enchant job : orderedJobs()) {
@@ -2522,6 +2561,15 @@ public class AutoEnchantModule extends Module {
      * to the next one before the type is called empty; finishing the list returns the cursor to the first chest.
      */
     private final Map<String, Integer> bookChestCursor = new HashMap<>();
+    /**
+     * Chests already opened in this search round for one book, keyed by enchantment id.
+     *
+     * <p>A frame only names the book it was placed for; the chest under it can be refilled by hand with another book
+     * for another piece. When the bound chests do not hold the wanted book, the fetch falls through to every other
+     * known book chest (the union of all bindings) and lets {@link #learnBookChest(BlockPos)} rebind by content. This
+     * set keeps that sweep to one window per chest per round instead of reopening the same wrong chest forever.
+     */
+    private final Map<String, Set<BlockPos>> bookChestProbed = new HashMap<>();
     /**
      * Book types this bot itself emptied from a chest, keyed by {@code "x,y,z|id"}. When that chest is opened again and
      * the book is missing, the absence is explained by our own withdrawal, so the binding is kept for the restock - a
@@ -4082,9 +4130,9 @@ public class AutoEnchantModule extends Module {
             var emptyChest = currentBookChest(book);
             if (emptyChest.isPresent()) openingPosition = emptyChest.get();
             if (cursor == 0 && bookOutOfStock(book, book.id() + " " + book.level()
-                + " is in none of the " + bookChestCandidates(book.id()).size() + " bound book chest(s)")) return;
+                + " is in none of the " + bookChestSearchOrder(book.id()).size() + " known book chest(s)")) return;
             reenter(State.RESTOCK_ENCHANTED_BOOK_GO_TO_CHEST, book.id() + " " + book.level()
-                + " is in none of the bound book chests");
+                + " is in none of the known book chests");
             return;
         }
         if (!hasFreeInventorySlot()) {
@@ -4102,8 +4150,9 @@ public class AutoEnchantModule extends Module {
             // A missing book marker is a supply problem, not a failed enchant: the piece keeps its progress in the bag
             // and the branch is entered again on the next tick. A marker that stays missing for the whole stockout
             // timeout is the same dead end as an empty chest, so it is evacuated the same way.
-            if (bookOutOfStock(book, "No book chest is bound for " + book.id() + " " + book.level())) return;
-            retryBranch("No book chest is bound for " + book.id() + " " + book.level());
+            bookChestProbed.remove(EnchantPresetCatalog.shortId(book.id()));
+            if (bookOutOfStock(book, "No book chest holds " + book.id() + " " + book.level())) return;
+            retryBranch("No book chest holds " + book.id() + " " + book.level());
             return;
         }
         openingPosition = chest.get();
@@ -4197,6 +4246,7 @@ public class AutoEnchantModule extends Module {
             String key = book.id() + "|" + book.level();
             bookStockoutUntil.remove(key);
             bookStockoutLooks.remove(key);
+            bookChestProbed.remove(EnchantPresetCatalog.shortId(book.id()));
         }
         if (job == null || job.item == null) return;
         jobStockoutUntil.remove(jobKey(job));
@@ -4314,9 +4364,9 @@ public class AutoEnchantModule extends Module {
         }
         var chest = currentBookChest(next.book());
         if (chest.isEmpty()) {
-            // A missing book marker is a supply problem, not a failed enchant: the type is skipped this round and the
-            // merge phase reports what is still missing.
-            trace("no book chest is bound for {} {}; skipping it in this campaign",
+            // Every known book chest was already opened for this type in this round without finding it; the merge
+            // phase reports what is still missing. The next round probes the chests again.
+            trace("no unchecked book chest left for {} {}; skipping it in this campaign",
                 next.book().id(), next.book().level());
             fetchIndex++;
             return true;
@@ -4703,8 +4753,11 @@ public class AutoEnchantModule extends Module {
         if (slots.isEmpty()) {
             // Contents are authoritative: learnBookChest may have just detached this chest from the type because it now
             // holds other books. The cursor already names the chest that took its place (or the list is empty), so
-            // advancing here would skip the next source. Re-resolve the chest through NEXT_BOOK instead.
+            // advancing here would skip the next source. Re-resolve the chest through NEXT_BOOK instead. The chest is
+            // marked as checked this round so the sweep of the other book chests moves on to the next one.
             if (!bookChestCandidates(required.id()).contains(openingPosition)) {
+                bookChestProbed.computeIfAbsent(EnchantPresetCatalog.shortId(required.id()), key -> new HashSet<>())
+                    .add(openingPosition);
                 trace("book chest at {} holds no {} {}; it was repurposed and is no longer a source",
                     openingPosition, required.id(), required.level());
                 state = State.RESTOCK_ENCHANTED_BOOK_CLOSE;
@@ -4713,17 +4766,17 @@ public class AutoEnchantModule extends Module {
             // The same enchantment may be stocked in several chests: an empty one falls through to the next before
             // the type is called empty, so one book chest does not hide a copy that sits in another.
             if (advanceBookChest(required)) {
-                trace("book chest at {} holds no {} {}; trying the next bound chest", openingPosition,
+                trace("book chest at {} holds no {} {}; trying the next book chest", openingPosition,
                     required.id(), required.level());
                 state = State.RESTOCK_ENCHANTED_BOOK_CLOSE;
                 return;
             }
-            // The whole list came up empty. This type leaves the campaign and the first bound chest is waited on
+            // The whole search order came up empty. This type leaves the campaign and the first chest is waited on
             // afterwards; no retry counter and no back-off here.
             fetchEmpty.add(required);
             fetchIndex++;
             Map<String, Integer> held = bookChestContents();
-            trace("book chest at {} holds no {} {}; no other bound chest has it either{}", openingPosition,
+            trace("book chest at {} holds no {} {}; no other known book chest has it either{}", openingPosition,
                 required.id(), required.level(), held.isEmpty() ? "" : " (this one holds " + describeEnchants(held) + ")");
             state = State.RESTOCK_ENCHANTED_BOOK_CLOSE;
             return;
@@ -4731,6 +4784,9 @@ public class AutoEnchantModule extends Module {
         // Never take more than the bag can hold: the batch is bounded by free slots as well as by the type's deficit.
         int budget = Math.max(1, freeInventorySlots());
         List<Integer> take = slots.subList(0, Math.min(slots.size(), Math.min(want, budget)));
+        // The book was found, possibly in a chest that the frame did not name. The next search for this type starts a
+        // fresh sweep of its (now updated) bindings instead of skipping the chests already probed this round.
+        bookChestProbed.remove(EnchantPresetCatalog.shortId(required.id()));
         // If this withdraw takes every matching copy, note that the next visit's empty chest is our own doing. A
         // multi-book chest keeps its binding for a restock instead of looking repurposed.
         String drainKey = bookChestKey(openingPosition, required.id());
@@ -7307,6 +7363,7 @@ public class AutoEnchantModule extends Module {
         state = State.ENTRYPOINT; target = null; itemSnapshot = null; operations = List.of(); books = List.of();
         operationIndex = bookIndex = 0; activeContainerId = 0; sourceSlot = playerSlot = -1;
         fetchQueue.clear(); fetchIndex = 0; fetchBefore = 0; fetchEmpty.clear(); bookChestCursor.clear();
+        bookChestProbed.clear();
         failureReason = null; grindRequired = false; keepCursed = false; keepDone = false;
         batchGrindPass = false; batchGrindTotal = 0; batchGrindDone = 0; grindBlankBefore = -1;
         clearAllPathFutures(); clearActionFuture();
