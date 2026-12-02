@@ -1051,7 +1051,8 @@ public class AutoEnchantModule extends Module {
             if (pos == null || !World.isChunkLoadedBlockPos(pos.x(), pos.z())) continue;
             int blockId = World.getBlock(pos.x(), pos.y(), pos.z()).id();
             if ((role.equals("anvil") && isAnvil(blockId))
-                || (role.equals("grindstone") && blockId == BlockRegistry.GRINDSTONE.id())) positions.add(pos);
+                || (role.equals("grindstone") && blockId == BlockRegistry.GRINDSTONE.id())
+                || (role.equals("craftingTable") && blockId == BlockRegistry.CRAFTING_TABLE.id())) positions.add(pos);
         }
         return !positions.isEmpty();
     }
@@ -1064,19 +1065,6 @@ public class AutoEnchantModule extends Module {
      */
     private boolean autoFillStations(AutoEnchantConfig config) {
         boolean changed = false;
-        // The exp spot is where the BOT already stands when it works the platform: defaulting an unset spot to its
-        // current block means a fresh install can farm XP without a hand-written coordinate, and a configured spot is
-        // never moved by a later scan.
-        if (isUnset(config.ExpFarmSpot)) {
-            var player = CACHE.getPlayerCache().getThePlayer();
-            if (player != null) {
-                BlockPos spot = new BlockPos((int) Math.floor(player.getX()), (int) Math.floor(player.getY()),
-                    (int) Math.floor(player.getZ()));
-                config.ExpFarmSpot = spot;
-                info("Auto-enchant: exp farm spot defaulted to the BOT position {}", spot);
-                changed = true;
-            }
-        }
         BlockPos anvil = findNearestBlock(this::isAnvil);
         if (anvil != null && !anvil.equals(config.anvil)) {
             if (isUnset(config.anvil)) info("Auto-enchant: scanned anvil at {}", anvil);
@@ -1097,6 +1085,23 @@ public class AutoEnchantModule extends Module {
             else info("Auto-enchant: crafting table moved, {} instead of {}", craftingTable, config.craftingTable);
             config.craftingTable = craftingTable;
             changed = true;
+        }
+        // The exp spot is where the BOT already stands when it works the platform. Defaulting it on the very first
+        // tick captured the login position instead: on a server where the bot spawns at the world spawn and then
+        // travels to the farm, that wrote a coordinate millions of blocks away and every XP wait failed to path
+        // there. Only default once a platform block (anvil / grindstone / crafting table) is actually in range, so
+        // the captured position is the one the bot works from. A configured spot is never moved by a later scan.
+        if (isUnset(config.ExpFarmSpot) && (anvil != null || grindstone != null || craftingTable != null)) {
+            var player = CACHE.getPlayerCache().getThePlayer();
+            if (player != null) {
+                BlockPos spot = new BlockPos((int) Math.floor(player.getX()), (int) Math.floor(player.getY()),
+                    (int) Math.floor(player.getZ()));
+                if (!BlockPos.ZERO.equals(spot)) {
+                    config.ExpFarmSpot = spot;
+                    info("Auto-enchant: exp farm spot defaulted to the BOT position {}", spot);
+                    changed = true;
+                }
+            }
         }
         return changed;
     }
@@ -2872,6 +2877,15 @@ public class AutoEnchantModule extends Module {
                         batchJob.displayName());
                 }
                 adoptCarried(carried);
+                return;
+            }
+            // Every remaining piece may still be in the bag but parked in a retry cooldown. Releasing the latch here
+            // made the batch look complete while its pieces were still carried, so the next tick recorded the same
+            // batch again and reopened the pickup chest in a loop. Wait for the cooldown instead.
+            if (hasCoolingBatchPiece()) {
+                setWorkflowStatus("Batch paused: the remaining pieces are in a retry cooldown");
+                awaitRestockUntil(System.currentTimeMillis() + 1_000L);
+                state = State.AWAIT_RESTOCK;
                 return;
             }
             // No unfinished piece of the batch is left. Send its finished products to the unload chest together;
@@ -7235,6 +7249,24 @@ public class AutoEnchantModule extends Module {
     }
 
     /**
+     * True when a piece of the recorded batch is still in the bag but parked in a retry cooldown. Such a piece is
+     * neither pending (it is deliberately skipped) nor finished, so without this check the batch looks complete and
+     * is released while its pieces are still carried; ENTRYPOINT then records the same batch again and the bot loops
+     * on the pickup chest without enchanting anything.
+     */
+    private boolean hasCoolingBatchPiece() {
+        if (batchJob == null) return false;
+        for (int slot = 9; slot <= 44; slot++) {
+            ItemStack stack = playerItem(slot);
+            if (stack == null) continue;
+            var job = runnableJobFor(stack);
+            if (job.isEmpty() || job.get() != batchJob) continue;
+            if (isCoolingDown(stack)) return true;
+        }
+        return false;
+    }
+
+    /**
      * True when the piece in hand already carries its job's whole target set, i.e. its last merge step is done. In row
      * order that is the end of the piece; in step order an intermediate step leaves the piece unfinished in the bag.
      * The name counts too: a piece that still has to be renamed has not finished its work.
@@ -7548,7 +7580,15 @@ public class AutoEnchantModule extends Module {
             state = State.NEXT_ENCHANT;
             return;
         }
-        // Last piece of the batch: unload every finished product of this job together.
+        // Last piece of the batch: unload every finished product of this job together. If the remaining pieces are
+        // only parked in a retry cooldown they are not finished - releasing the latch here would re-record the same
+        // batch on the next tick, so wait for them instead.
+        if (hasCoolingBatchPiece()) {
+            setWorkflowStatus("Batch paused: the remaining pieces are in a retry cooldown");
+            awaitRestockUntil(System.currentTimeMillis() + 1_000L);
+            state = State.AWAIT_RESTOCK;
+            return;
+        }
         batchUnload = true;
         trace("batch complete: unloading all finished products of {} together",
             target == null ? "this job" : target.displayName());
