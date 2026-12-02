@@ -13,7 +13,7 @@ Everything is declared by item frames; no coordinates have to be typed in. A fra
 | A damageable piece of equipment (enchanted or named) | A job template. Its enchantments become the target set and its name becomes the rename target. **The frame is the switch**: on the platform = job enabled, taken down = disabled but never deleted. |
 | Blank equipment (no enchantments, no name) | Only says where that item type is picked up; never creates or toggles a job. |
 | An enchanted book | The supply chest for that enchantment (`sharpness`, `mending`, …). |
-| An anvil (any damage stage) | The anvil restock chest. |
+| An anvil (any damage stage) | The anvil restock chest. It may hold finished anvils, or iron blocks/ingots/nuggets; iron is crafted into an anvil at the nearest crafting table. |
 | Redstone dust | The shared pickup chest (blanks go in here). |
 | Redstone block | The shared deposit chest (finished, half-done and failed pieces). |
 
@@ -41,7 +41,7 @@ Start with `enabled` off and a test world: this plugin moves real items through 
 - `autoEnchant set <id> outputEnchants add|del|clear|list`
 - `autoEnchant batchSize <n>`, `batchOrder <row|step>`
 - `autoEnchant experienceSource <none|kill|exp>`, `killWindow <ticks>`, `killGap <ticks>`, `killMinKills <n>`, `ExpFarmSpot <x> <y> <z>`
-- `autoEnchant grindstone <x> <y> <z>`, `anvil <x> <y> <z>`, `anvilChest <x> <y> <z>`, `anvilRestock <stacks>`
+- `autoEnchant grindstone <x> <y> <z>`, `anvil <x> <y> <z>`, `anvilChest <x> <y> <z>`, `craftingTable <x> <y> <z>`, `anvilRestock <stacks>`
 - `autoEnchant scanRange <horizontal> <vertical>`
 - `autoEnchant actionDelay|restartDelay|openRetry|waitForInteractTimeout <ticks>`
 - `autoEnchant renameOnly on|off`, `logTradeStatusToDiscord on|off`

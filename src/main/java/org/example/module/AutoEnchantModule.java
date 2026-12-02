@@ -13,6 +13,7 @@ import com.zenith.feature.inventory.InventoryActionRequest;
 import com.zenith.feature.inventory.actions.ClickItem;
 import com.zenith.feature.inventory.actions.CloseContainer;
 import com.zenith.feature.inventory.actions.DropItem;
+import com.zenith.feature.inventory.actions.PlaceRecipe;
 import com.zenith.feature.inventory.actions.RenameItem;
 import com.zenith.feature.inventory.actions.ShiftClick;
 import com.zenith.feature.inventory.util.InventoryActionMacros;
@@ -45,6 +46,14 @@ import org.geysermc.mcprotocollib.protocol.data.game.inventory.ClickItemAction;
 import org.geysermc.mcprotocollib.protocol.data.game.inventory.ContainerType;
 import org.geysermc.mcprotocollib.protocol.data.game.inventory.ShiftClickItemAction;
 import org.geysermc.mcprotocollib.protocol.data.game.item.ItemStack;
+import org.geysermc.mcprotocollib.protocol.data.game.recipe.display.ShapedCraftingRecipeDisplay;
+import org.geysermc.mcprotocollib.protocol.data.game.recipe.display.ShapelessCraftingRecipeDisplay;
+import org.geysermc.mcprotocollib.protocol.data.game.recipe.display.slot.CompositeSlotDisplay;
+import org.geysermc.mcprotocollib.protocol.data.game.recipe.display.slot.EmptySlotDisplay;
+import org.geysermc.mcprotocollib.protocol.data.game.recipe.display.slot.ItemSlotDisplay;
+import org.geysermc.mcprotocollib.protocol.data.game.recipe.display.slot.ItemStackSlotDisplay;
+import org.geysermc.mcprotocollib.protocol.data.game.recipe.display.slot.SlotDisplay;
+import org.geysermc.mcprotocollib.protocol.data.game.recipe.display.slot.WithRemainderSlotDisplay;
 import org.geysermc.mcprotocollib.protocol.data.game.item.component.DataComponentTypes;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.inventory.ClientboundContainerSetDataPacket;
 
@@ -372,8 +381,11 @@ public class AutoEnchantModule extends Module {
         Map<String, List<BlockPos>> foundStations = new LinkedHashMap<>();
         foundStations.put("anvil", new ArrayList<>());
         foundStations.put("grindstone", new ArrayList<>());
+        foundStations.put("craftingTable", new ArrayList<>());
         addConfiguredStations(config.anvil == null ? List.of() : List.of(config.anvil), "anvil", foundStations);
         addConfiguredStations(config.grindstone == null ? List.of() : List.of(config.grindstone), "grindstone", foundStations);
+        addConfiguredStations(config.craftingTable == null ? List.of() : List.of(config.craftingTable),
+            "craftingTable", foundStations);
 
         List<Marker> foundMarkers = new ArrayList<>();
         List<JobFrame> foundJobFrames = new ArrayList<>();
@@ -510,7 +522,8 @@ public class AutoEnchantModule extends Module {
         int enabledJobs = (int) jobs().stream()
             .filter(job -> job.enabled).count();
         status = "Scanned: " + stations.get("anvil").size() + " anvils, "
-            + stations.get("grindstone").size() + " grindstones, " + markers.size() + " container markers, "
+            + stations.get("grindstone").size() + " grindstones, "
+            + stations.get("craftingTable").size() + " crafting tables, " + markers.size() + " container markers, "
             + foundJobFrames.size() + " job frame(s), " + blankChests.size() + " blank frame(s); " + enabledJobs
             + " of " + jobs().size() + " job(s) enabled"
             + (newJobs > 0 ? ", " + newJobs + " new" : "")
@@ -1076,6 +1089,13 @@ public class AutoEnchantModule extends Module {
             if (isUnset(config.grindstone)) info("Auto-enchant: scanned grindstone at {}", grindstone);
             else info("Auto-enchant: grindstone moved, {} instead of {}", grindstone, config.grindstone);
             config.grindstone = grindstone;
+            changed = true;
+        }
+        BlockPos craftingTable = findNearestBlock(id -> id == BlockRegistry.CRAFTING_TABLE.id());
+        if (craftingTable != null && !craftingTable.equals(config.craftingTable)) {
+            if (isUnset(config.craftingTable)) info("Auto-enchant: scanned crafting table at {}", craftingTable);
+            else info("Auto-enchant: crafting table moved, {} instead of {}", craftingTable, config.craftingTable);
+            config.craftingTable = craftingTable;
             changed = true;
         }
         return changed;
@@ -2086,6 +2106,13 @@ public class AutoEnchantModule extends Module {
         RESTOCK_ANVIL_AWAIT_WITHDRAW,
         CRAFT_ANVIL_BLOCKS,
         AWAIT_CRAFT_ANVIL_BLOCKS,
+        /** Open the nearest crafting table to turn iron materials from the anvil supply into an anvil. */
+        CRAFT_ANVIL_TABLE_GO_TO,
+        CRAFT_ANVIL_TABLE_AWAIT_INTERACT,
+        /** Pick the next recipe (nuggets -> ingots, ingots -> blocks, blocks + ingots -> anvil) and place it. */
+        CRAFT_ANVIL_CRAFT,
+        CRAFT_ANVIL_AWAIT_PLACE,
+        CRAFT_ANVIL_AWAIT_TAKE,
         RESTOCK_ENCHANTED_BOOK_GO_TO_CHEST,
         RESTOCK_ENCHANTED_BOOK__AWAIT_WITHDRAW,
         ENCHANT_INTERACT_WITH_ANVIL,
@@ -2559,6 +2586,20 @@ public class AutoEnchantModule extends Module {
     private int anvilSupplyEmptyRounds;
     private static final int ANVIL_SUPPLY_EMPTY_ROUNDS = 3;
     /**
+     * The item last taken from the anvil supply and how much of it the bag held before the click. A transfer is
+     * confirmed by that count growing, whichever item it was: an anvil, a block, an ingot or a nugget.
+     */
+    private int supplyWithdrawItemId = -1;
+    private int supplyWithdrawBefore;
+    /**
+     * Consecutive failures to turn the iron in the bag into an anvil. A recipe book without the anvil recipe (or a
+     * crafting table that refuses the placement) must park after a few attempts instead of opening the table forever.
+     */
+    private int anvilCraftFailures;
+    private static final int MAX_ANVIL_CRAFT_FAILURES = 3;
+    /** Retries of the shift-click that moves one crafted result into the bag. */
+    private int craftTakeRetries;
+    /**
      * Book types found out of stock, and the time until they are tried again. Keyed by {@code id|level}.
      *
      * <p>A required book with no copy in its chest used to park the workflow on that chest forever: the batch keeps
@@ -2790,9 +2831,18 @@ public class AutoEnchantModule extends Module {
                 case RESTOCK_ANVIL_WITHDRAW -> handleSupplyWindow();
                 case RESTOCK_ANVIL_TAKE -> takeSupplyAnvils();
                 case RESTOCK_ANVIL_AWAIT_WITHDRAW -> verifySupplyTransfer();
-                case CLOSE_SUPPLY -> closeContainer(State.CRAFT_ANVIL_BLOCKS);
+                // A supply chest can hold a finished anvil or only iron. A finished anvil is placed straight away
+                // when the bag already holds the restock target (or cannot make another); otherwise the iron is
+                // turned into an anvil at the crafting table first.
+                case CLOSE_SUPPLY -> closeContainer(shouldPlaceAnvil()
+                    ? State.CRAFT_ANVIL_BLOCKS : State.CRAFT_ANVIL_TABLE_GO_TO);
                 case CRAFT_ANVIL_BLOCKS -> placeAnvil();
                 case AWAIT_CRAFT_ANVIL_BLOCKS -> waitForPlacement();
+                case CRAFT_ANVIL_TABLE_GO_TO -> beginAnvilCraftingOpen();
+                case CRAFT_ANVIL_TABLE_AWAIT_INTERACT -> handleCraftingTableWindow();
+                case CRAFT_ANVIL_CRAFT -> craftStep();
+                case CRAFT_ANVIL_AWAIT_PLACE -> awaitCraftPlacement();
+                case CRAFT_ANVIL_AWAIT_TAKE -> awaitCraftResult();
                 default -> { }
             }
         } catch (Exception e) {
@@ -3196,6 +3246,11 @@ public class AutoEnchantModule extends Module {
             reportMissingGrindstone(openingPosition);
             return;
         }
+        // The crafting table is a workstation like the grindstone, so the storage-container check above cannot see it.
+        if (state == State.CRAFT_ANVIL_TABLE_GO_TO && craftingTableMissing(openingPosition)) {
+            reportMissingCraftingTable(openingPosition);
+            return;
+        }
         // One kill window before a window is opened. Book and anvil work keeps the BOT behind a container for far
         // longer than the silverfish farm tolerates, so the farm is cleared right before the pause, not after it.
         if (killWindowDue() && openContainerId() == 0 && beginKillWindow(state)) return;
@@ -3224,6 +3279,7 @@ public class AutoEnchantModule extends Module {
             case POST_ENCHANT_INPUT_GO_TO -> State.POST_ENCHANT_INPUT_AWAIT_INTERACT;
             case POST_ENCHANT_OVERFLOW_GO_TO -> State.POST_ENCHANT_OVERFLOW_AWAIT_INTERACT;
             case RESTOCK_ANVIL_GO_TO_CHEST -> State.RESTOCK_ANVIL_WITHDRAW;
+            case CRAFT_ANVIL_TABLE_GO_TO -> State.CRAFT_ANVIL_TABLE_AWAIT_INTERACT;
             default -> state;
         };
     }
@@ -6264,7 +6320,8 @@ public class AutoEnchantModule extends Module {
     /** The container-open path of the trip in flight; each chest family owns its own future, as in the trader. */
     private PathingRequestFuture openPathFuture() {
         return switch (state) {
-            case RESTOCK_INPUT_WITHDRAW, RESTOCK_ENCHANTED_BOOK_WITHDRAW, RESTOCK_ANVIL_WITHDRAW -> restockPathingFuture;
+            case RESTOCK_INPUT_WITHDRAW, RESTOCK_ENCHANTED_BOOK_WITHDRAW, RESTOCK_ANVIL_WITHDRAW,
+                 CRAFT_ANVIL_TABLE_AWAIT_INTERACT -> restockPathingFuture;
             case GRINDSTONE_AWAIT_INTERACT -> interactWithGrindstone;
             case ENCHANT_AWAIT_INTERACT_WITH_ANVIL -> interactWithAnvil;
             case STORE_AWAIT_INTERACT -> storePathingFuture;
@@ -6276,8 +6333,8 @@ public class AutoEnchantModule extends Module {
     /** Files the path just started under the trip that opened it; called while the OPEN_* state is still current. */
     private void setOpenPathFuture(PathingRequestFuture future) {
         switch (state) {
-            case RESTOCK_INPUT_GO_TO_CHEST, RESTOCK_ENCHANTED_BOOK_GO_TO_CHEST, RESTOCK_ANVIL_GO_TO_CHEST ->
-                restockPathingFuture = future;
+            case RESTOCK_INPUT_GO_TO_CHEST, RESTOCK_ENCHANTED_BOOK_GO_TO_CHEST, RESTOCK_ANVIL_GO_TO_CHEST,
+                 CRAFT_ANVIL_TABLE_GO_TO -> restockPathingFuture = future;
             case GRINDSTONE_GO_TO_CHEST -> interactWithGrindstone = future;
             case ENCHANT_INTERACT_WITH_ANVIL -> interactWithAnvil = future;
             case STORE_GO_TO_CHEST -> storePathingFuture = future;
@@ -6289,8 +6346,8 @@ public class AutoEnchantModule extends Module {
     private void clearOpenPathFuture() {
         openPathPending = false;
         switch (state) {
-            case RESTOCK_INPUT_WITHDRAW, RESTOCK_ENCHANTED_BOOK_WITHDRAW, RESTOCK_ANVIL_WITHDRAW ->
-                restockPathingFuture = PathingRequestFuture.rejected;
+            case RESTOCK_INPUT_WITHDRAW, RESTOCK_ENCHANTED_BOOK_WITHDRAW, RESTOCK_ANVIL_WITHDRAW,
+                 CRAFT_ANVIL_TABLE_AWAIT_INTERACT -> restockPathingFuture = PathingRequestFuture.rejected;
             case GRINDSTONE_AWAIT_INTERACT -> interactWithGrindstone = PathingRequestFuture.rejected;
             case ENCHANT_AWAIT_INTERACT_WITH_ANVIL -> interactWithAnvil = PathingRequestFuture.rejected;
             case STORE_AWAIT_INTERACT -> storePathingFuture = PathingRequestFuture.rejected;
@@ -6395,6 +6452,12 @@ public class AutoEnchantModule extends Module {
         }
         var supply = containerPosition("anvil_supply");
         if (supply.isEmpty()) {
+            // No supply chest to open, but iron already in the bag can still become an anvil.
+            if (bagHasAnvilMaterials()) {
+                setWorkflowStatus("Anvil is gone at " + anvilPosition + "; crafting one from the iron in the bag");
+                state = State.CRAFT_ANVIL_TABLE_GO_TO;
+                return;
+            }
             // Keep the enchantItem and stay on the station: no retry and no back-off, the same check runs on the next
             // tick so a supply chest bound in the meantime is used.
             setWorkflowStatus("Anvil is gone at " + anvilPosition + " and no anvil supply chest is bound");
@@ -6438,48 +6501,402 @@ public class AutoEnchantModule extends Module {
         state = State.RESTOCK_ANVIL_TAKE;
     }
 
+    /**
+     * Withdraws from the anvil supply window whatever is needed to put an anvil back at the station.
+     *
+     * <p>The window may hold finished anvils, iron blocks, iron ingots or iron nuggets, in any mix. A finished anvil is
+     * taken first (one stack at a time, as before). When the window holds no anvil, the bag is topped up with the iron
+     * the plan still lacks: blocks for the anvil itself, ingots for the blocks that still have to be crafted, and
+     * nuggets for the ingots. The withdrawal stops as soon as the bag can make the target number of anvils, so a
+     * stack of 64 blocks is not carried when three are enough.
+     */
     private void takeSupplyAnvils() {
-        if (countStacks(ItemRegistry.ANVIL) >= PLUGIN_CONFIG.anvilRestockStacks) {
+        int target = Math.max(1, PLUGIN_CONFIG.anvilRestockStacks);
+        if (countStacks(ItemRegistry.ANVIL) >= target) {
             anvilSupplyEmptyRounds = 0;
             state = State.CLOSE_SUPPLY;
             return;
         }
-        int slot = findAnvilInTop();
-        if (slot < 0) {
-            // The container is there, it is simply out of anvils. Re-entering the open branch straight away turned this
-            // into a spin (~150 opens per minute, five hours on the live bot) that looked like work in the log. Park it
-            // instead after a few empty windows, and say so once per back-off step: restocking the barrel is the only
-            // way out, so waiting is the honest behaviour.
-            if (++anvilSupplyEmptyRounds < ANVIL_SUPPLY_EMPTY_ROUNDS) {
-                reenter(State.RESTOCK_ANVIL_GO_TO_CHEST,
-                    "Anvil supply at " + openingPosition + " holds no anvil");
-                return;
-            }
-            long now = System.currentTimeMillis();
-            long backoff = Math.min(MISSING_CONTAINER_MAX_MS, MISSING_CONTAINER_MIN_MS
-                * (1L << Math.min(4, anvilSupplyEmptyRounds - ANVIL_SUPPLY_EMPTY_ROUNDS)));
-            String what = "The anvil supply at " + openingPosition + " holds no anvil; checking again in "
-                + (backoff / 1000) + "s";
-            warn("Auto-enchant: {} - put anvils back there, the station at {} cannot be rebuilt without one", what,
-                anvilPosition);
-            setWorkflowStatus(what);
-            awaitRestockUntil(now + backoff);
-            if (openContainerId() != 0) closeContainer(State.AWAIT_RESTOCK); else state = State.AWAIT_RESTOCK;
+        int anvilSlot = findInTop(ItemRegistry.ANVIL.id());
+        if (anvilSlot >= 0) {
+            anvilSupplyEmptyRounds = 0;
+            withdrawSupplySlot(anvilSlot);
             return;
         }
-        anvilSupplyEmptyRounds = 0;
-        submit(new ShiftClick(openContainerId(), slot, ShiftClickItemAction.LEFT_CLICK), State.RESTOCK_ANVIL_AWAIT_WITHDRAW);
+        // No finished anvil in the window: take the iron needed to craft one.
+        int ironSlot = findNeededIronSlot(target);
+        if (ironSlot >= 0) {
+            anvilSupplyEmptyRounds = 0;
+            withdrawSupplySlot(ironSlot);
+            return;
+        }
+        // Nothing more to withdraw. If the bag already holds iron, craft from that; otherwise it is a real stockout.
+        if (bagHasAnvilMaterials()) {
+            anvilSupplyEmptyRounds = 0;
+            setWorkflowStatus("Anvil supply holds no anvil; crafting one from the iron in the bag");
+            state = State.CLOSE_SUPPLY;
+            return;
+        }
+        // The container is there, it is simply out of anvils and iron. Re-entering the open branch straight away turned
+        // this into a spin (~150 opens per minute, five hours on the live bot) that looked like work in the log. Park it
+        // instead after a few empty windows, and say so once per back-off step: restocking the barrel is the only way
+        // out, so waiting is the honest behaviour.
+        if (++anvilSupplyEmptyRounds < ANVIL_SUPPLY_EMPTY_ROUNDS) {
+            reenter(State.RESTOCK_ANVIL_GO_TO_CHEST,
+                "Anvil supply at " + openingPosition + " holds no anvil or iron");
+            return;
+        }
+        long now = System.currentTimeMillis();
+        long backoff = Math.min(MISSING_CONTAINER_MAX_MS, MISSING_CONTAINER_MIN_MS
+            * (1L << Math.min(4, anvilSupplyEmptyRounds - ANVIL_SUPPLY_EMPTY_ROUNDS)));
+        String what = "The anvil supply at " + openingPosition + " holds no anvil or iron; checking again in "
+            + (backoff / 1000) + "s";
+        warn("Auto-enchant: {} - put anvils or iron (nuggets, ingots, blocks) back there, the station at {} cannot be "
+            + "rebuilt without one", what, anvilPosition);
+        setWorkflowStatus(what);
+        awaitRestockUntil(now + backoff);
+        if (openContainerId() != 0) closeContainer(State.AWAIT_RESTOCK); else state = State.AWAIT_RESTOCK;
+    }
+
+    /** Shift-clicks one stack out of the open supply window and records what the transfer check should watch. */
+    private void withdrawSupplySlot(int slot) {
+        ItemStack stack = openContainer().getItemStack(slot);
+        supplyWithdrawItemId = stack == null || stack == Container.EMPTY_STACK ? -1 : stack.getId();
+        supplyWithdrawBefore = supplyWithdrawItemId < 0 ? 0 : countItemsById(supplyWithdrawItemId);
+        submit(new ShiftClick(openContainerId(), slot, ShiftClickItemAction.LEFT_CLICK),
+            State.RESTOCK_ANVIL_AWAIT_WITHDRAW);
     }
 
     private void verifySupplyTransfer() {
-        if (countStacks(ItemRegistry.ANVIL) >= PLUGIN_CONFIG.anvilRestockStacks) { state = State.CLOSE_SUPPLY; return; }
-        if (waitForActionTimer.tick(interactTimeoutTicks())) {
-            // The anvil did not arrive: the window stays open and the click is sent again on the next tick.
-            setWorkflowStatus("The anvil in the supply container at " + openingPosition + " was not transferred");
+        if (supplyWithdrawItemId >= 0 && countItemsById(supplyWithdrawItemId) > supplyWithdrawBefore) {
             state = State.RESTOCK_ANVIL_TAKE;
             return;
         }
-        state = State.RESTOCK_ANVIL_TAKE;
+        if (waitForActionTimer.tick(interactTimeoutTicks())) {
+            // The item did not arrive: the window stays open and the click is sent again on the next tick.
+            setWorkflowStatus("The item in the supply container at " + openingPosition + " was not transferred");
+            state = State.RESTOCK_ANVIL_TAKE;
+        }
+    }
+
+    /**
+     * The slot in the open supply window that holds iron the bag still needs, or -1 when the bag already has enough.
+     * Blocks are preferred over ingots over nuggets so the fewest items have to be carried.
+     */
+    private int findNeededIronSlot(int targetAnvils) {
+        int needAnvils = Math.max(0, targetAnvils - countStacks(ItemRegistry.ANVIL));
+        if (needAnvils == 0) return -1;
+        int blocks = countItemsById(ItemRegistry.IRON_BLOCK.id());
+        int ingots = countItemsById(ItemRegistry.IRON_INGOT.id());
+        int nuggets = countItemsById(ItemRegistry.IRON_NUGGET.id());
+        int blocksNeed = needAnvils * 3;
+        int blocksShort = Math.max(0, blocksNeed - blocks);
+        int ingotsNeed = needAnvils * 4 + blocksShort * 9;
+        int nuggetsNeed = Math.max(0, ingotsNeed - ingots) * 9;
+        if (blocks < blocksNeed) {
+            int slot = findInTop(ItemRegistry.IRON_BLOCK.id());
+            if (slot >= 0) return slot;
+        }
+        if (ingots < ingotsNeed) {
+            int slot = findInTop(ItemRegistry.IRON_INGOT.id());
+            if (slot >= 0) return slot;
+        }
+        if (nuggets < nuggetsNeed) {
+            int slot = findInTop(ItemRegistry.IRON_NUGGET.id());
+            if (slot >= 0) return slot;
+        }
+        return -1;
+    }
+
+    /** True when the bag holds any iron that can still become an anvil. */
+    private boolean bagHasAnvilMaterials() {
+        return countItemsById(ItemRegistry.IRON_BLOCK.id()) > 0
+            || countItemsById(ItemRegistry.IRON_INGOT.id()) > 0
+            || countItemsById(ItemRegistry.IRON_NUGGET.id()) > 0;
+    }
+
+    /**
+     * Whether the bag already holds enough anvils to skip the crafting table, or holds at least one and no longer
+     * enough iron for another. In both cases the station is rebuilt now and the next restock tops the supply up.
+     */
+    private boolean shouldPlaceAnvil() {
+        int target = Math.max(1, PLUGIN_CONFIG.anvilRestockStacks);
+        int anvils = countStacks(ItemRegistry.ANVIL);
+        if (anvils <= 0) return false;
+        return anvils >= target || !canCraftAnotherAnvil();
+    }
+
+    /**
+     * True when the iron in the bag is worth at least one anvil. Every conversion (9 nuggets -> 1 ingot, 9 ingots ->
+     * 1 block) is lossless, so the total value decides whether another anvil is reachable: 3 blocks + 4 ingots = 279
+     * nuggets.
+     */
+    private boolean canCraftAnotherAnvil() {
+        long nuggetValue = (long) countItemsById(ItemRegistry.IRON_BLOCK.id()) * 81L
+            + (long) countItemsById(ItemRegistry.IRON_INGOT.id()) * 9L
+            + countItemsById(ItemRegistry.IRON_NUGGET.id());
+        return nuggetValue >= 279L;
+    }
+
+    /** Resolves the crafting table, walks to it and opens it. */
+    private void beginAnvilCraftingOpen() {
+        if (!isCraftingTable(openingPosition)) {
+            BlockPos table = craftingTablePosition();
+            if (table == null) {
+                String what = "No crafting table near the BOT; cannot craft an anvil from the iron in the bag";
+                warn("Auto-enchant: {}", what);
+                setWorkflowStatus(what);
+                awaitRestockUntil(System.currentTimeMillis() + MISSING_CONTAINER_MAX_MS);
+                state = State.AWAIT_RESTOCK;
+                return;
+            }
+            openingPosition = table;
+        }
+        beginOpen();
+    }
+
+    private void handleCraftingTableWindow() {
+        if (openContainer().getType() != ContainerType.CRAFTING) {
+            fail("Crafting table position did not open a crafting table");
+            return;
+        }
+        state = State.CRAFT_ANVIL_CRAFT;
+    }
+
+    /**
+     * One craft per call: the recipe that is needed next is placed in the open crafting table. Nuggets become ingots,
+     * ingots become blocks, and 3 blocks + 4 ingots become the anvil. The anvil recipe is tried first so a single
+     * anvil is produced before the remaining material is converted for the next one.
+     */
+    private void craftStep() {
+        int target = Math.max(1, PLUGIN_CONFIG.anvilRestockStacks);
+        int anvils = countStacks(ItemRegistry.ANVIL);
+        if (anvils >= target) {
+            anvilCraftFailures = 0;
+            closeContainer(State.CRAFT_ANVIL_BLOCKS);
+            return;
+        }
+        int needAnvils = target - anvils;
+        int blocks = countItemsById(ItemRegistry.IRON_BLOCK.id());
+        int ingots = countItemsById(ItemRegistry.IRON_INGOT.id());
+        int nuggets = countItemsById(ItemRegistry.IRON_NUGGET.id());
+        int blocksNeed = needAnvils * 3;
+        int blocksShort = Math.max(0, blocksNeed - blocks);
+        int ingotsNeed = needAnvils * 4 + blocksShort * 9;
+        int ingotsShort = Math.max(0, ingotsNeed - ingots);
+
+        if (blocks >= 3 && ingots >= 4) {
+            int recipe = findCraftingRecipeId(ItemRegistry.ANVIL.id(),
+                java.util.Set.of(ItemRegistry.IRON_BLOCK.id(), ItemRegistry.IRON_INGOT.id()));
+            if (recipe < 0) { craftFailure("the anvil recipe is not in the recipe book"); return; }
+            submitCraft(recipe, "an anvil");
+            return;
+        }
+        if (blocksShort > 0 && ingots >= 9) {
+            int recipe = findCraftingRecipeId(ItemRegistry.IRON_BLOCK.id(),
+                java.util.Set.of(ItemRegistry.IRON_INGOT.id()));
+            if (recipe < 0) { craftFailure("the iron block recipe is not in the recipe book"); return; }
+            submitCraft(recipe, "an iron block");
+            return;
+        }
+        if (ingotsShort > 0 && nuggets >= 9) {
+            int recipe = findCraftingRecipeId(ItemRegistry.IRON_INGOT.id(),
+                java.util.Set.of(ItemRegistry.IRON_NUGGET.id()));
+            if (recipe < 0) { craftFailure("the iron ingot recipe (nuggets) is not in the recipe book"); return; }
+            submitCraft(recipe, "an iron ingot");
+            return;
+        }
+
+        // Nothing else can be crafted from what the bag holds.
+        if (anvils > 0) {
+            // Some anvils were produced but the material ran out before the restock target: place one and let the next
+            // restock top the supply up again.
+            anvilCraftFailures = 0;
+            closeContainer(State.CRAFT_ANVIL_BLOCKS);
+            return;
+        }
+        if (blocks > 0 || ingots > 0 || nuggets > 0) {
+            String what = "The iron in the bag is not enough for an anvil (" + blocks + " blocks, " + ingots
+                + " ingots, " + nuggets + " nuggets)";
+            warn("Auto-enchant: {}", what);
+            setWorkflowStatus(what + "; waiting for the supply chest to be restocked");
+            awaitRestockUntil(System.currentTimeMillis() + MISSING_CONTAINER_MAX_MS);
+            closeContainer(State.AWAIT_RESTOCK);
+            return;
+        }
+        String what = "No anvil and no iron left to craft one";
+        warn("Auto-enchant: {}", what);
+        setWorkflowStatus(what);
+        awaitRestockUntil(System.currentTimeMillis() + MISSING_CONTAINER_MAX_MS);
+        closeContainer(State.AWAIT_RESTOCK);
+    }
+
+    private void submitCraft(int recipeId, String what) {
+        anvilCraftFailures = 0;
+        craftTakeRetries = 0;
+        setWorkflowStatus("Crafting " + what + " at the crafting table");
+        submit(new PlaceRecipe(openContainerId(), recipeId, false), State.CRAFT_ANVIL_AWAIT_PLACE);
+    }
+
+    private void craftFailure(String reason) {
+        if (++anvilCraftFailures >= MAX_ANVIL_CRAFT_FAILURES) {
+            anvilCraftFailures = 0;
+            warn("Auto-enchant: cannot craft an anvil: {}; parking the station until the recipe is unlocked or an "
+                + "anvil is restocked", reason);
+            awaitRestockUntil(System.currentTimeMillis() + MISSING_CONTAINER_MAX_MS);
+            closeContainer(State.AWAIT_RESTOCK);
+            return;
+        }
+        warn("Auto-enchant: cannot craft an anvil: {}", reason);
+        closeContainer(State.CHECK_ANVIL);
+    }
+
+    /** Waits for the placed recipe to produce a result, then moves that result into the bag. */
+    private void awaitCraftPlacement() {
+        ItemStack result = openContainer().getItemStack(0);
+        if (result != null && result != Container.EMPTY_STACK) {
+            craftTakeRetries = 0;
+            submit(new ShiftClick(openContainerId(), 0, ShiftClickItemAction.LEFT_CLICK),
+                State.CRAFT_ANVIL_AWAIT_TAKE);
+            return;
+        }
+        if (waitForActionTimer.tick(interactTimeoutTicks())) {
+            craftFailure("the crafting table did not place the recipe");
+        }
+    }
+
+    /** Waits for a shift-clicked result to leave the crafting table, then crafts the next step. */
+    private void awaitCraftResult() {
+        ItemStack result = openContainer().getItemStack(0);
+        if (result == null || result == Container.EMPTY_STACK) {
+            state = State.CRAFT_ANVIL_CRAFT;
+            return;
+        }
+        if (!waitForActionTimer.tick(interactTimeoutTicks())) return;
+        if (++craftTakeRetries >= 3) {
+            craftTakeRetries = 0;
+            craftFailure("the crafted result did not move into the bag");
+            return;
+        }
+        submit(new ShiftClick(openContainerId(), 0, ShiftClickItemAction.LEFT_CLICK),
+            State.CRAFT_ANVIL_AWAIT_TAKE);
+    }
+
+    /**
+     * The crafting table to use: the configured one while it is still a table (or merely out of view), otherwise the
+     * nearest table in scan range.
+     *
+     * <p>The configured position is kept while its chunk is unloaded, exactly like the grindstone: the bot walks to it
+     * and the chunk loads on the way. Only a loaded position that no longer holds a table is replaced, so a table that
+     * was moved a few blocks is found again without forgetting one that is simply far away.
+     */
+    private BlockPos craftingTablePosition() {
+        AutoEnchantConfig config = AutoEnchantPlugin.PLUGIN_CONFIG;
+        BlockPos configured = config.craftingTable;
+        if (!isUnset(configured)) {
+            boolean loaded = World.isChunkLoadedBlockPos(configured.x(), configured.z());
+            if (!loaded || isCraftingTable(configured)) return configured;
+        }
+        BlockPos nearest = findNearestBlock(id -> id == BlockRegistry.CRAFTING_TABLE.id());
+        if (nearest != null && !nearest.equals(configured)) {
+            config.craftingTable = nearest;
+            com.zenith.Globals.saveConfigAsync();
+            info("Auto-enchant: scanned crafting table at {}", nearest);
+        }
+        return nearest != null ? nearest : configured;
+    }
+
+    private boolean isCraftingTable(BlockPos pos) {
+        return pos != null && World.isChunkLoadedBlockPos(pos.x(), pos.z())
+            && World.getBlock(pos.x(), pos.y(), pos.z()).id() == BlockRegistry.CRAFTING_TABLE.id();
+    }
+
+    private boolean craftingTableMissing(BlockPos pos) {
+        return pos != null && World.isChunkLoadedBlockPos(pos.x(), pos.z())
+            && World.getBlock(pos.x(), pos.y(), pos.z()).id() != BlockRegistry.CRAFTING_TABLE.id();
+    }
+
+    private void reportMissingCraftingTable(BlockPos pos) {
+        long now = System.currentTimeMillis();
+        Long until = missingContainerUntil.get(pos);
+        if (until != null && now < until) {
+            awaitRestockUntil(until);
+            state = State.AWAIT_RESTOCK;
+            return;
+        }
+        int misses = missingContainerMisses.merge(pos, 1, Integer::sum);
+        long backoff = Math.min(MISSING_CONTAINER_MAX_MS,
+            MISSING_CONTAINER_MIN_MS * (1L << Math.min(4, misses - 1)));
+        missingContainerUntil.put(pos, now + backoff);
+        String what = "The crafting table at " + pos + " is gone; checking again in " + (backoff / 1000) + "s";
+        warn("Auto-enchant: {} - an anvil cannot be crafted from the iron in the bag without it", what);
+        setWorkflowStatus(what);
+        awaitRestockUntil(now + backoff);
+        if (openContainerId() != 0) closeContainer(State.AWAIT_RESTOCK); else state = State.AWAIT_RESTOCK;
+    }
+
+    /**
+     * Finds the recipe-book id for a crafting recipe that produces {@code outputItemId} and only uses the allowed
+     * ingredients. Matching the ingredients matters: several recipes produce an iron ingot (nuggets, an iron block),
+     * and picking the wrong one would consume blocks that are needed for the anvil.
+     */
+    private int findCraftingRecipeId(int outputItemId, java.util.Set<Integer> allowedIngredients) {
+        for (var entry : CACHE.getRecipeCache().getRecipeBookEntries().int2ObjectEntrySet()) {
+            var display = entry.getValue().display();
+            java.util.List<SlotDisplay> ingredients;
+            SlotDisplay result;
+            if (display instanceof ShapedCraftingRecipeDisplay shaped) {
+                ingredients = shaped.ingredients();
+                result = shaped.result();
+            } else if (display instanceof ShapelessCraftingRecipeDisplay shapeless) {
+                ingredients = shapeless.ingredients();
+                result = shapeless.result();
+            } else {
+                continue;
+            }
+            if (!slotDisplayContainsItem(result, outputItemId)) continue;
+            boolean ok = true;
+            int nonEmpty = 0;
+            for (SlotDisplay ingredient : ingredients) {
+                if (ingredient instanceof EmptySlotDisplay) continue;
+                // An empty cell is sometimes sent as an air item instead of an empty display.
+                if (slotDisplayContainsItem(ingredient, ItemRegistry.AIR.id())) continue;
+                nonEmpty++;
+                if (!slotDisplayMatchesAny(ingredient, allowedIngredients)) { ok = false; break; }
+            }
+            if (ok && nonEmpty > 0) return entry.getIntKey();
+        }
+        return -1;
+    }
+
+    private boolean slotDisplayContainsItem(SlotDisplay display, int itemId) {
+        if (display == null) return false;
+        if (display instanceof ItemSlotDisplay item) return item.item() == itemId;
+        if (display instanceof ItemStackSlotDisplay stack) {
+            return stack.itemStack() != null && stack.itemStack().getId() == itemId;
+        }
+        if (display instanceof CompositeSlotDisplay composite) {
+            for (SlotDisplay child : composite.contents()) if (slotDisplayContainsItem(child, itemId)) return true;
+            return false;
+        }
+        if (display instanceof WithRemainderSlotDisplay remainder) return slotDisplayContainsItem(remainder.input(), itemId);
+        return false;
+    }
+
+    private boolean slotDisplayMatchesAny(SlotDisplay display, java.util.Set<Integer> itemIds) {
+        if (display == null) return false;
+        if (display instanceof ItemSlotDisplay item) return itemIds.contains(item.item());
+        if (display instanceof ItemStackSlotDisplay stack) {
+            return stack.itemStack() != null && itemIds.contains(stack.itemStack().getId());
+        }
+        if (display instanceof CompositeSlotDisplay composite) {
+            for (SlotDisplay child : composite.contents()) if (slotDisplayMatchesAny(child, itemIds)) return true;
+            return false;
+        }
+        if (display instanceof WithRemainderSlotDisplay remainder) return slotDisplayMatchesAny(remainder.input(), itemIds);
+        // Tags and fuel slots cannot be resolved cheaply; treating them as non-matching keeps a wrong recipe from
+        // being chosen (the item-specific recipes above always resolve to a concrete item id).
+        return false;
     }
 
     private void placeAnvil() {
@@ -6771,6 +7188,17 @@ public class AutoEnchantModule extends Module {
         return stacks;
     }
 
+    /** Counts single items of one registry id in the BOT inventory, including while a window is open. */
+    private int countItemsById(int itemId) {
+        if (itemId < 0) return 0;
+        int total = 0;
+        for (int slot = 9; slot <= 44; slot++) {
+            ItemStack stack = playerItem(slot);
+            if (stack != null && stack.getId() == itemId) total += stack.getAmount();
+        }
+        return total;
+    }
+
     /** Counts carried stacks of one registry id, used to size how many pieces a restock withdrawal delivered. */
     private int countCarriedById(int itemId) {
         if (itemId < 0) return 0;
@@ -7024,10 +7452,11 @@ public class AutoEnchantModule extends Module {
         return true;
     }
 
-    private int findAnvilInTop() {
+    /** First slot of the open container's top section holding the registry id, or -1. */
+    private int findInTop(int itemId) {
         for (int slot = 0; slot < topSlots(); slot++) {
             ItemStack stack = openContainer().getItemStack(slot);
-            if (stack != null && stack.getId() == ItemRegistry.ANVIL.id()) return slot;
+            if (stack != null && stack.getId() == itemId) return slot;
         }
         return -1;
     }
@@ -7497,7 +7926,7 @@ public class AutoEnchantModule extends Module {
     }
     private int topSlots() { return ContainerTypeInfoRegistry.REGISTRY.get(openContainer().getType()).topSlots(); }
     private boolean isStorageWindow() { return openContainer().getType() != ContainerType.ANVIL && openContainer().getType() != ContainerType.GRINDSTONE && topSlots() >= 9; }
-    private boolean isWaitingForWindow() { return state == State.RESTOCK_INPUT_WITHDRAW || state == State.RESTOCK_ENCHANTED_BOOK_WITHDRAW || state == State.GRINDSTONE_AWAIT_INTERACT || state == State.ENCHANT_AWAIT_INTERACT_WITH_ANVIL || state == State.STORE_AWAIT_INTERACT || state == State.POST_ENCHANT_INPUT_AWAIT_INTERACT || state == State.POST_ENCHANT_OVERFLOW_AWAIT_INTERACT || state == State.RESTOCK_ANVIL_WITHDRAW; }
+    private boolean isWaitingForWindow() { return state == State.RESTOCK_INPUT_WITHDRAW || state == State.RESTOCK_ENCHANTED_BOOK_WITHDRAW || state == State.GRINDSTONE_AWAIT_INTERACT || state == State.ENCHANT_AWAIT_INTERACT_WITH_ANVIL || state == State.STORE_AWAIT_INTERACT || state == State.POST_ENCHANT_INPUT_AWAIT_INTERACT || state == State.POST_ENCHANT_OVERFLOW_AWAIT_INTERACT || state == State.RESTOCK_ANVIL_WITHDRAW || state == State.CRAFT_ANVIL_TABLE_AWAIT_INTERACT; }
     private int inventoryContainerSlot(int playerInventorySlot, int top) { return top + playerInventorySlot - 9; }
     private int findEmptyPlayerSlot(int top) {
         for (int slot = 9; slot <= 44; slot++) if (openContainer().getItemStack(inventoryContainerSlot(slot, top)) == Container.EMPTY_STACK) return slot;

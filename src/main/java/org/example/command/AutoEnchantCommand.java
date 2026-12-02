@@ -53,6 +53,7 @@ public class AutoEnchantCommand extends Command {
                 "ExpFarmSpot <x> <y> <z>",
                 "anvil <x> <y> <z>",
                 "anvilChest <x> <y> <z>",
+                "craftingTable <x> <y> <z>",
                 "killWindow <ticks>",
                 "killGap <ticks>",
                 "killMinKills <kills>",
@@ -493,6 +494,21 @@ public class AutoEnchantCommand extends Command {
                     .addField("Applies", "Supply chest for a replacement anvil", false);
                 return OK;
             })))
+            .then(literal("craftingTable").then(argument("craftingTablePos", blockPos()).executes(c -> {
+                // Used to turn iron from the anvil supply chest into an anvil when the chest holds no finished anvil.
+                var tablePos = getBlockPos(c, "craftingTablePos");
+                if (World.isChunkLoadedBlockPos(tablePos.x(), tablePos.z())) {
+                    c.getSource().getEmbed()
+                        .addField("Block At CraftingTable Pos", World.getBlock(tablePos).name());
+                }
+                PLUGIN_CONFIG.craftingTable = tablePos;
+                inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onTradeListChange());
+                c.getSource().getEmbed()
+                    .title("Crafting Table Set")
+                    .addField("Position", tablePos)
+                    .addField("Applies", "Crafts anvils from iron nuggets, ingots or blocks", false);
+                return OK;
+            })))
             .then(literal("killWindow").then(argument("ticks", time()).executes(c -> {
                 // One kill window: KillAura on for this long at the exp spot, a few silverfish die, and the aura goes
                 // off again so the enchant work continues. 0 disables the windows.
@@ -653,6 +669,7 @@ public class AutoEnchantCommand extends Command {
                 .addField("Grindstone", PLUGIN_CONFIG.grindstone)
                 .addField("Anvil", PLUGIN_CONFIG.anvil)
                 .addField("AnvilChest", PLUGIN_CONFIG.anvilChest)
+                .addField("Crafting Table", PLUGIN_CONFIG.craftingTable)
                 .addField("Item Frame Scan Range", "h:" + PLUGIN_CONFIG.scanHorizontalBlocks + "/n" + "v:" + PLUGIN_CONFIG.scanVerticalBlocks + " blocks")
                 .addField("Log Trade Status To Discord", PLUGIN_CONFIG.logTradeStatusToDiscord);
         }

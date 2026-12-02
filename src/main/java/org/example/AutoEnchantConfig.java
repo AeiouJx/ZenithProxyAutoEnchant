@@ -27,7 +27,18 @@ public class AutoEnchantConfig {
     public BlockPos grindstone = BlockPos.ZERO;
     public BlockPos anvil = BlockPos.ZERO;
     public BlockPos anvilChest = BlockPos.ZERO;
+    /**
+     * Crafting table used to turn iron into anvils when the anvil supply chest holds nuggets, ingots or blocks
+     * instead of finished anvils. Discovered by the scan (nearest table) and resolved again on demand when the
+     * stored position no longer holds a table.
+     */
+    public BlockPos craftingTable = BlockPos.ZERO;
 
+    /**
+     * Anvil stacks the supply chest should leave in the bag. A supply chest can hold anvils directly, or iron in any
+     * form: nuggets are crafted into ingots, ingots into blocks, and 3 blocks + 4 ingots into an anvil at
+     * {@link #craftingTable}. The station is only declared out of stock when none of those materials exist.
+     */
     public int anvilRestockStacks = 1;
     /**
      * How many pieces of one equipment are enchanted per batch. A restock tops the bag up to this number, counting
@@ -184,7 +195,8 @@ final class AutoEnchantConfigSerializer implements ConfigSerializer {
     public static final AutoEnchantConfigSerializer INSTANCE = new AutoEnchantConfigSerializer();
 
     /** Single position fields at the root. */
-    private static final List<String> ROOT_POSITIONS = List.of("ExpFarmSpot", "grindstone", "anvil", "anvilChest");
+    private static final List<String> ROOT_POSITIONS =
+        List.of("ExpFarmSpot", "grindstone", "anvil", "anvilChest", "craftingTable");
     /** Position fields of one enchant entry. */
     private static final List<String> ENCHANT_POSITIONS =
         List.of("inputItemChest", "outputChest", "framePos");
