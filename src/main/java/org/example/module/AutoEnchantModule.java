@@ -2600,9 +2600,13 @@ public class AutoEnchantModule extends Module {
      * Consecutive supply clicks that landed nothing. A window whose contents changed server-side, or a bag with no
      * room, never recovers by sending the same shift-click again: the live BOT re-sent it once a second for minutes
      * while nothing moved. After a few failures the window is closed and the branch backs off.
+     *
+     * <p>{@link #supplyWithdrawRounds} counts the parked runs since the last item that actually arrived and drives
+     * that backoff, so a supply that keeps refusing costs one warning instead of a click a second for hours.
      */
     private int supplyWithdrawFailures;
     private static final int MAX_SUPPLY_WITHDRAW_FAILURES = 3;
+    private int supplyWithdrawRounds;
     /**
      * Consecutive failures to turn the iron in the bag into an anvil. A recipe book without the anvil recipe (or a
      * crafting table that refuses the placement) must park after a few attempts instead of opening the table forever.
@@ -6519,6 +6523,7 @@ public class AutoEnchantModule extends Module {
 
     private void handleSupplyWindow() {
         if (!isStorageWindow()) { fail("Anvil supply position did not open a storage container"); return; }
+        supplyWithdrawFailures = 0;
         state = State.RESTOCK_ANVIL_TAKE;
     }
 
@@ -6543,23 +6548,21 @@ public class AutoEnchantModule extends Module {
         int ironSlot = anvilSlot >= 0 ? -1 : findNeededIronSlot(target);
         int pick = anvilSlot >= 0 ? anvilSlot : ironSlot;
         if (pick >= 0) {
-            // A full bag has nowhere to put the stack, and the server drops the shift-click without an answer - the
-            // live BOT sat on this window re-sending it for minutes. Free a slot from a finished product or a surplus
-            // book first; when nothing can be freed, report the full bag instead of clicking into the void.
-            if (findEmptyPlayerSlot(topSlots()) < 0) {
+            // A full bag has nowhere to put the stack and ZenithProxy simulates the shift-click before sending it:
+            // with no destination it sends nothing at all, which is why the live BOT re-clicked the same slot for
+            // fifteen minutes while a real anvil sat in the chest. Free a slot first; only when nothing can be freed
+            // is the bag reported.
+            if (!supplyStackFits(openContainer().getItemStack(pick))) {
                 if (flushFinishedProduct("no free slot to take the anvil supply")
-                    || flushSurplusBooks("no free slot to take the anvil supply")) {
+                    || flushSurplusBooks("no free slot to take the anvil supply")
+                    || flushExcessInput("no free slot to take the anvil supply")) {
                     supplyWithdrawFailures = 0;
                     closeContainer(State.POST_ENCHANT);
                     return;
                 }
                 supplyWithdrawFailures = 0;
-                String what = "Cannot withdraw from the anvil supply at " + openingPosition
-                    + ": the BOT bag is full";
-                warn("Auto-enchant: {}", what);
-                setWorkflowStatus(what);
-                awaitRestockUntil(System.currentTimeMillis() + MISSING_CONTAINER_MIN_MS);
-                closeContainer(State.AWAIT_RESTOCK);
+                parkSupply("Cannot withdraw from the anvil supply at " + openingPosition
+                    + ": the BOT bag is full");
                 return;
             }
             anvilSupplyEmptyRounds = 0;
@@ -6603,24 +6606,58 @@ public class AutoEnchantModule extends Module {
             State.RESTOCK_ANVIL_AWAIT_WITHDRAW);
     }
 
+    /**
+     * Whether the stack about to be withdrawn can actually enter the bag.
+     *
+     * <p>A shift-click is simulated client-side before it is sent. With no empty player slot and no partial stack of
+     * the same item to merge into, ZenithProxy's {@code ShiftClick} returns no packet, so the server never sees the
+     * click and nothing arrives - the same silent nothing a stale window produces. An upper-bound stack size of 64 is
+     * right for every anvil material (anvils, iron blocks, ingots and nuggets all stack to 64).
+     */
+    private boolean supplyStackFits(ItemStack stack) {
+        if (stack == null || stack == Container.EMPTY_STACK) return false;
+        for (int slot = 9; slot <= 44; slot++) {
+            ItemStack carried = playerItem(slot);
+            if (carried == null) return true;
+            if (carried.getAmount() < 64 && sameStackIdentity(carried, stack)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Closes the supply window and parks the restock branch with an escalating backoff so the idle kill can run.
+     * The first park of a run is logged; the repeats only update the status line, so a supply that stays empty or
+     * refuses does not flood the log.
+     */
+    private void parkSupply(String what) {
+        if (supplyWithdrawRounds == 0) warn("Auto-enchant: {}", what);
+        setWorkflowStatus(what);
+        long backoff = Math.min(MISSING_CONTAINER_MAX_MS,
+            MISSING_CONTAINER_MIN_MS * (1L << Math.min(4, supplyWithdrawRounds)));
+        supplyWithdrawRounds = Math.min(8, supplyWithdrawRounds + 1);
+        awaitRestockUntil(System.currentTimeMillis() + backoff);
+        if (openContainerId() != 0) closeContainer(State.AWAIT_RESTOCK); else state = State.AWAIT_RESTOCK;
+    }
+
     private void verifySupplyTransfer() {
         if (supplyWithdrawItemId >= 0 && countItemsById(supplyWithdrawItemId) > supplyWithdrawBefore) {
             supplyWithdrawFailures = 0;
+            supplyWithdrawRounds = 0;
             state = State.RESTOCK_ANVIL_TAKE;
             return;
         }
         if (waitForActionTimer.tick(interactTimeoutTicks())) {
             // The item did not arrive. One retry is a slow server; a run of them means the window is stale (its
-            // contents changed server-side) or the bag has no room, neither of which a repeated click fixes. Close the
-            // window so the next visit reads fresh contents, and park with the usual backoff so the idle kill runs.
+            // contents changed server-side) or the bag cannot take the stack, neither of which a repeated click fixes.
+            // Close the window so the next visit reads fresh contents, and park with the usual backoff so the idle
+            // kill runs.
             if (++supplyWithdrawFailures >= MAX_SUPPLY_WITHDRAW_FAILURES) {
                 supplyWithdrawFailures = 0;
-                String what = "The anvil supply at " + openingPosition
-                    + " refused " + MAX_SUPPLY_WITHDRAW_FAILURES + " withdrawal(s); reopening it in a moment";
-                warn("Auto-enchant: {}", what);
-                setWorkflowStatus(what);
-                awaitRestockUntil(System.currentTimeMillis() + MISSING_CONTAINER_MIN_MS);
-                if (openContainerId() != 0) closeContainer(State.AWAIT_RESTOCK); else state = State.AWAIT_RESTOCK;
+                String what = "The anvil supply at " + openingPosition + " refused "
+                    + MAX_SUPPLY_WITHDRAW_FAILURES + " withdrawal(s); reopening it in a moment";
+                trace("supply withdrawal failed: item id {} unchanged at {}, {} free slot(s)", supplyWithdrawItemId,
+                    supplyWithdrawBefore, freeInventorySlots());
+                parkSupply(what);
                 return;
             }
             setWorkflowStatus("The item in the supply container at " + openingPosition + " was not transferred");
@@ -7033,6 +7070,9 @@ public class AutoEnchantModule extends Module {
      * @return true when a return trip was started and the caller must stop its own step
      */
     private boolean flushExcessInput(String reason) {
+        // The supply and idle branches may reach here with no piece in hand; the recorded batch still names the job
+        // whose raw pieces may go back.
+        if (target == null && batchJob != null) target = batchJob;
         if (target == null || returningExcessInput || flushing) return false;
         if (containerPosition(target, "input").isEmpty()) return false;
         List<Integer> raw = new ArrayList<>();
