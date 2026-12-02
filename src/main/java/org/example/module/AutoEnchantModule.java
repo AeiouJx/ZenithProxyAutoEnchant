@@ -134,8 +134,13 @@ public class AutoEnchantModule extends Module {
     private final Map<String, List<BlockPos>> stations = new LinkedHashMap<>();
     private final List<Marker> markers = new ArrayList<>();
     private final List<JobFrame> jobFrames = new ArrayList<>();
-    /** Set after the one scan the module performs itself; every later scan is the scan command. */
+    /** Set after the startup scan actually sees the layout; every later scan is the scan command. */
     private boolean scanDone;
+    /** Startup-scan retry state: the first scan often runs before the platform's chunks are loaded. */
+    private int scanAttempts;
+    private long nextScanAt;
+    private static final int SCAN_STARTUP_ATTEMPTS = 15;
+    private static final long SCAN_STARTUP_RETRY_MS = 2_000L;
     private volatile String status = "Not scanned";
     private volatile long lastScanAt;
     private volatile int lastAnvilContainerId = -1;
@@ -250,6 +255,11 @@ public class AutoEnchantModule extends Module {
 
     private void reset() {
         BARITONE.stop();
+        // A new connection starts with the platform possibly out of view: let the startup scan run again instead of
+        // reusing a layout read before the disconnect.
+        scanDone = false;
+        scanAttempts = 0;
+        nextScanAt = 0;
         missingContainerUntil.clear();
         missingContainerMisses.clear();
         pickupChestMisses.clear();
@@ -327,12 +337,24 @@ public class AutoEnchantModule extends Module {
                 .build());
         }
 
-        // One scan when the module starts working, then only on demand: the layout (stations, frames, markers) is
-        // re-read by the scan command, never on a timer. A periodic scan walked the world every 5s and silently
-        // rewrote the anvil and grindstone positions while the BOT worked.
+        // The startup scan is retried until the platform is actually in view: right after a restart the player is
+        // loaded before the chunks around the frames and chests are, and a scan that saw nothing used to mark itself
+        // done and leave the whole run to a manual 'autoEnchant scan'. Only the startup scan retries; once it found
+        // the layout there is no periodic scan (a timer used to rewrite the anvil and grindstone while the BOT worked).
         if (!scanDone && CACHE.getPlayerCache().getThePlayer() != null) {
-            scanDone = true;
-            scanNow();
+            long now = System.currentTimeMillis();
+            if (now >= nextScanAt) {
+                scanNow();
+                if (!markers.isEmpty() || !jobFrames.isEmpty()) {
+                    scanDone = true;
+                } else if (++scanAttempts >= SCAN_STARTUP_ATTEMPTS) {
+                    scanDone = true;
+                    warn("Auto-enchant: the startup scan found no frame or marker after {} attempts; run "
+                        + "'autoEnchant scan' once the platform is loaded", SCAN_STARTUP_ATTEMPTS);
+                } else {
+                    nextScanAt = now + SCAN_STARTUP_RETRY_MS;
+                }
+            }
         }
         monitorXpFarming();
         tick();
@@ -1031,6 +1053,19 @@ public class AutoEnchantModule extends Module {
      */
     private boolean autoFillStations(AutoEnchantConfig config) {
         boolean changed = false;
+        // The exp spot is where the BOT already stands when it works the platform: defaulting an unset spot to its
+        // current block means a fresh install can farm XP without a hand-written coordinate, and a configured spot is
+        // never moved by a later scan.
+        if (isUnset(config.ExpFarmSpot)) {
+            var player = CACHE.getPlayerCache().getThePlayer();
+            if (player != null) {
+                BlockPos spot = new BlockPos((int) Math.floor(player.getX()), (int) Math.floor(player.getY()),
+                    (int) Math.floor(player.getZ()));
+                config.ExpFarmSpot = spot;
+                info("Auto-enchant: exp farm spot defaulted to the BOT position {}", spot);
+                changed = true;
+            }
+        }
         BlockPos anvil = findNearestBlock(this::isAnvil);
         if (anvil != null && !anvil.equals(config.anvil)) {
             if (isUnset(config.anvil)) info("Auto-enchant: scanned anvil at {}", anvil);
@@ -2767,6 +2802,34 @@ public class AutoEnchantModule extends Module {
     }
 
     private void beginInput() {
+        if (openContainerId() != 0) {
+            // A command reset, another module or the user can leave a window open; the trader
+            // funnels through awaitContainerClosed before every chest, so do the same here.
+            setWorkflowStatus("Closing an open container before the next transaction");
+            closeContainer(State.ENTRYPOINT);
+            return;
+        }
+        // A recorded batch owns the workflow until its last piece is done: resume only its pieces, never start a
+        // different job's fetch while its finished products are still waiting in the bag. This runs before the
+        // runnable check on purpose. Opening a book chest can drop its binding (learnBookChest) in the middle of a
+        // batch, which takes the job out of runnableJobs while its pieces are still in the bag; returning on "no
+        // runnable job" would strand them forever, because nothing would ever count the empty looks that evacuate
+        // the batch. Resuming it lets NEXT_BOOK reach the stockout path and unload.
+        if (batchJob != null) {
+            int carried = findCarriedEquipment(batchJob);
+            if (carried >= 0) {
+                if (!runnableSet.contains(batchJob)) {
+                    trace("resuming the batch of {} even though its job is not runnable right now",
+                        batchJob.displayName());
+                }
+                adoptCarried(carried);
+                return;
+            }
+            // No unfinished piece of the batch is left. Send its finished products to the unload chest together;
+            // if none are left either (dropped/failed piece), release the latch so the next batch can be fetched.
+            if (!beginBatchUnload()) closeBatch();
+            return;
+        }
         List<AutoEnchantConfig.Enchant> runnable = runnableJobs();
         if (runnable.isEmpty()) {
             setWorkflowStatus(configProblems().isEmpty()
@@ -2778,25 +2841,10 @@ public class AutoEnchantModule extends Module {
             idleWait();
             return;
         }
-        if (openContainerId() != 0) {
-            // A command reset, another module or the user can leave a window open; the trader
-            // funnels through awaitContainerClosed before every chest, so do the same here.
-            setWorkflowStatus("Closing an open container before the next transaction");
-            closeContainer(State.ENTRYPOINT);
-            return;
-        }
         // A target enchantItem already in the BOT inventory is an interrupted transaction, not a fresh fetch: it is resumed
         // as-is and never reset, so work the BOT already paid for is kept.
-        // A recorded batch owns the workflow until its last piece is done: resume only its pieces, never start a
-        // different job's fetch while its finished products are still waiting in the bag.
         int carried = findCarriedEquipment(batchJob);
         if (carried >= 0) { adoptCarried(carried); return; }
-        if (batchJob != null) {
-            // No unfinished piece of the batch is left. Send its finished products to the unload chest together;
-            // if none are left either (dropped/failed piece), release the latch so the next batch can be fetched.
-            if (!beginBatchUnload()) closeBatch();
-            return;
-        }
         // No batch record, but the bag may still hold finished pieces of a batch whose record died with the process.
         // Without adopting them the picker sees "nothing to resume", the quota counts those very pieces as a full
         // batch and the workflow loops on the pickup chest without ever withdrawing or unloading anything.

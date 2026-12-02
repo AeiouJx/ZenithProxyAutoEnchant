@@ -65,7 +65,7 @@ public class AutoEnchantConfig {
      */
     public boolean renameOnly = false;
 
-    public int actionDelay = 5;
+    public int actionDelay = 1;
     public long restartDelay = 5L;
     /**
      * Ticks to wait after a right click on a chest, anvil or grindstone before the click is sent again.
