@@ -807,12 +807,10 @@ public class AutoEnchantModule extends Module {
      * keep sending pieces to a chest that is no longer scanned.
      *
      * <p>The scan itself never deletes a book binding: a chest is often refilled while its frame is moved or missed by
-     * a scan, and the stored coordinate is the only hint that leads the bot back to it. The contents decide instead:
-     * every opened book chest is reconciled by {@link #learnBookChest(BlockPos)} - the books actually inside are bound
-     * to it, and a binding is dropped only when the chest still has books and the enchantment is not among them. The
-     * map is many-to-many: one chest can serve several enchantments and one enchantment can be stocked in several
-     * chests. Frame-declared chests keep the front of each list, ordered left to right like the template frames, and
-     * learned chests follow them.
+     * a scan, and the stored coordinate is the only hint that leads the bot back to it. Frame-declared chests are the
+     * priority sources and keep the front of each list, ordered left to right like the template frames; a coordinate
+     * learned by opening another chest follows them. {@link #learnBookChest(BlockPos)} adds those learned sources and
+     * drops one again when its chest holds other books but not that book - it never drops a frame-declared chest.
      */
     private boolean applyMarkerBindings(List<Marker> foundMarkers) {
         AutoEnchantConfig config = AutoEnchantPlugin.PLUGIN_CONFIG;
@@ -1174,10 +1172,10 @@ public class AutoEnchantModule extends Module {
     }
 
     /**
-     * The order a missing book is looked for: its own bound chests first, then every other chest that is bound to some
-     * book. The frame is only a hint; a chest refilled by hand may hold the book this enchantment needs even though the
-     * frame above it still shows another type. {@link #learnBookChest(BlockPos)} rebinds whatever the window really
-     * holds, so the sweep is what lets the map follow the contents instead of the stale frames.
+     * The order a missing book is looked for: its own bound chests first (the frame-declared ones at the front), then
+     * every other chest that is bound to some book. A chest under another frame may hold the book this enchantment
+     * needs - the frames are priority hints, not exclusive owners - so the sweep opens those chests once per round and
+     * {@link #learnBookChest(BlockPos)} adds the ones that really contain the book.
      */
     private List<BlockPos> bookChestSearchOrder(String enchantment) {
         List<BlockPos> chests = new ArrayList<>(bookChestCandidates(enchantment));
@@ -2601,8 +2599,9 @@ public class AutoEnchantModule extends Module {
      *
      * <p>A frame only names the book it was placed for; the chest under it can be refilled by hand with another book
      * for another piece. When the bound chests do not hold the wanted book, the fetch falls through to every other
-     * known book chest (the union of all bindings) and lets {@link #learnBookChest(BlockPos)} rebind by content. This
-     * set keeps that sweep to one window per chest per round instead of reopening the same wrong chest forever.
+     * known book chest (the union of all bindings) and {@link #learnBookChest(BlockPos)} adds the chests that really
+     * contain it. This set keeps that sweep to one window per chest per round instead of reopening the same wrong
+     * chest forever.
      */
     private final Map<String, Set<BlockPos>> bookChestProbed = new HashMap<>();
     /**
@@ -4689,19 +4688,16 @@ public class AutoEnchantModule extends Module {
     }
 
     /**
-     * Brings an opened chest's bindings in line with what it actually contains.
+     * Learns the books an opened chest really holds, without touching the coordinates declared by book frames.
      *
-     * <p>A frame can keep showing its old book after the chest was emptied by hand and refilled with a different book
-     * for another piece, so the frame is only a hint. The open window is the truth: every single-enchant book inside is
-     * bound to this chest, and the chest is detached from every enchantment that is not inside. That is what keeps the
-     * map useful after a manual swap instead of retrying a chest that no longer serves the book.
+     * <p>A book frame declares a priority source: its chest stays at the front of that enchantment's list and is never
+     * removed here, even when the book is not inside right now - the chest may be waiting for a restock, or the frame
+     * may sit above a chest that was refilled by hand. The open window is used to <em>add</em> sources: every
+     * single-enchant book inside is bound to this chest. A learned source (a chest that is not declared for that book)
+     * is dropped when the chest holds other books but not that one.
      *
-     * <p>Two cases keep the old bindings on purpose:
-     * <ul>
-     *   <li>the chest holds no enchanted book at all - the bot may have just taken the last copy, and an empty chest
-     *       must stay bound so it is checked again after the next restock;</li>
-     *   <li>the chest holds a merged book - its parts cannot be attributed safely, so nothing is detached.</li>
-     * </ul>
+     * <p>Two cases keep every binding on purpose: an empty chest (the bot may have just taken the last copy) and a
+     * chest holding a merged book (its parts cannot be attributed safely).
      */
     private void learnBookChest(BlockPos chest) {
         if (chest == null) return;
@@ -4725,6 +4721,14 @@ public class AutoEnchantModule extends Module {
                 List<BlockPos> chests = config.enchantBook.get(id);
                 int index = chests == null ? -1 : chests.indexOf(chest);
                 if (index < 0) continue;
+                if (frameDeclaresBookChest(id, chest)) {
+                    // The frame put this chest at the front on purpose. Its contents are a stock hint, not the
+                    // declaration: keep the priority source while the book is not inside and let the fetch try it again
+                    // after the next restock.
+                    trace("book chest at {} is the {} frame's chest; keeping it as the priority source although the "
+                        + "book is not inside", chest, id);
+                    continue;
+                }
                 if (bookChestDrainedByBot.remove(bookChestKey(chest, id))) {
                     // The bot took the last copy in an earlier visit; the chest is not repurposed, it is just waiting
                     // for a restock.
@@ -4742,13 +4746,23 @@ public class AutoEnchantModule extends Module {
                     bookChestCursor.remove(id);
                 }
                 changed = true;
-                trace("book chest at {} no longer holds {}; dropping that binding", chest, id);
+                trace("book chest at {} no longer holds {}; dropping that learned source", chest, id);
             }
         }
         if (changed) {
             com.zenith.Globals.saveConfigAsync();
             revalidateConfig();
         }
+    }
+
+    /** True when a book frame declares this chest for the enchantment; such a coordinate is priority and never dropped. */
+    private boolean frameDeclaresBookChest(String id, BlockPos chest) {
+        if (chest == null) return false;
+        String role = "book:" + EnchantPresetCatalog.shortId(id);
+        for (Marker marker : markers) {
+            if (role.equals(marker.role()) && chest.equals(marker.containerPos())) return true;
+        }
+        return false;
     }
 
     /** True when the open chest holds a book with several enchantments: the contents cannot be split per book. */
@@ -4799,15 +4813,16 @@ public class AutoEnchantModule extends Module {
             if (matchesBook(openContainer().getItemStack(slot), required)) slots.add(slot);
         }
         if (slots.isEmpty()) {
-            // Contents are authoritative: learnBookChest may have just detached this chest from the type because it now
-            // holds other books. The cursor already names the chest that took its place (or the list is empty), so
-            // advancing here would skip the next source. Re-resolve the chest through NEXT_BOOK instead. The chest is
-            // marked as checked this round so the sweep of the other book chests moves on to the next one.
+            // Contents are authoritative for learned sources: learnBookChest may have just dropped this chest from the
+            // type because it now holds other books. A frame-declared chest is never dropped, so it stays in the list
+            // and is simply tried again next round. The cursor already names the chest that took its place (or the list
+            // is empty), so advancing here would skip the next source. Re-resolve the chest through NEXT_BOOK instead.
+            // The chest is marked as checked this round so the sweep of the other book chests moves on to the next one.
             if (!bookChestCandidates(required.id()).contains(openingPosition)) {
                 bookChestProbed.computeIfAbsent(EnchantPresetCatalog.shortId(required.id()), key -> new HashSet<>())
                     .add(openingPosition);
-                trace("book chest at {} holds no {} {}; it was repurposed and is no longer a source",
-                    openingPosition, required.id(), required.level());
+                trace("book chest at {} holds no {} {}; dropping that learned source", openingPosition,
+                    required.id(), required.level());
                 state = State.RESTOCK_ENCHANTED_BOOK_CLOSE;
                 return;
             }
