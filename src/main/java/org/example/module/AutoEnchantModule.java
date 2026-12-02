@@ -2597,6 +2597,13 @@ public class AutoEnchantModule extends Module {
     private int supplyWithdrawItemId = -1;
     private int supplyWithdrawBefore;
     /**
+     * Consecutive supply clicks that landed nothing. A window whose contents changed server-side, or a bag with no
+     * room, never recovers by sending the same shift-click again: the live BOT re-sent it once a second for minutes
+     * while nothing moved. After a few failures the window is closed and the branch backs off.
+     */
+    private int supplyWithdrawFailures;
+    private static final int MAX_SUPPLY_WITHDRAW_FAILURES = 3;
+    /**
      * Consecutive failures to turn the iron in the bag into an anvil. A recipe book without the anvil recipe (or a
      * crafting table that refuses the placement) must park after a few attempts instead of opening the table forever.
      */
@@ -6528,20 +6535,35 @@ public class AutoEnchantModule extends Module {
         int target = Math.max(1, PLUGIN_CONFIG.anvilRestockStacks);
         if (countStacks(ItemRegistry.ANVIL) >= target) {
             anvilSupplyEmptyRounds = 0;
+            supplyWithdrawFailures = 0;
             state = State.CLOSE_SUPPLY;
             return;
         }
         int anvilSlot = findInTop(ItemRegistry.ANVIL.id());
-        if (anvilSlot >= 0) {
+        int ironSlot = anvilSlot >= 0 ? -1 : findNeededIronSlot(target);
+        int pick = anvilSlot >= 0 ? anvilSlot : ironSlot;
+        if (pick >= 0) {
+            // A full bag has nowhere to put the stack, and the server drops the shift-click without an answer - the
+            // live BOT sat on this window re-sending it for minutes. Free a slot from a finished product or a surplus
+            // book first; when nothing can be freed, report the full bag instead of clicking into the void.
+            if (findEmptyPlayerSlot(topSlots()) < 0) {
+                if (flushFinishedProduct("no free slot to take the anvil supply")
+                    || flushSurplusBooks("no free slot to take the anvil supply")) {
+                    supplyWithdrawFailures = 0;
+                    closeContainer(State.POST_ENCHANT);
+                    return;
+                }
+                supplyWithdrawFailures = 0;
+                String what = "Cannot withdraw from the anvil supply at " + openingPosition
+                    + ": the BOT bag is full";
+                warn("Auto-enchant: {}", what);
+                setWorkflowStatus(what);
+                awaitRestockUntil(System.currentTimeMillis() + MISSING_CONTAINER_MIN_MS);
+                closeContainer(State.AWAIT_RESTOCK);
+                return;
+            }
             anvilSupplyEmptyRounds = 0;
-            withdrawSupplySlot(anvilSlot);
-            return;
-        }
-        // No finished anvil in the window: take the iron needed to craft one.
-        int ironSlot = findNeededIronSlot(target);
-        if (ironSlot >= 0) {
-            anvilSupplyEmptyRounds = 0;
-            withdrawSupplySlot(ironSlot);
+            withdrawSupplySlot(pick);
             return;
         }
         // Nothing more to withdraw. If the bag already holds iron, craft from that; otherwise it is a real stockout.
@@ -6583,11 +6605,24 @@ public class AutoEnchantModule extends Module {
 
     private void verifySupplyTransfer() {
         if (supplyWithdrawItemId >= 0 && countItemsById(supplyWithdrawItemId) > supplyWithdrawBefore) {
+            supplyWithdrawFailures = 0;
             state = State.RESTOCK_ANVIL_TAKE;
             return;
         }
         if (waitForActionTimer.tick(interactTimeoutTicks())) {
-            // The item did not arrive: the window stays open and the click is sent again on the next tick.
+            // The item did not arrive. One retry is a slow server; a run of them means the window is stale (its
+            // contents changed server-side) or the bag has no room, neither of which a repeated click fixes. Close the
+            // window so the next visit reads fresh contents, and park with the usual backoff so the idle kill runs.
+            if (++supplyWithdrawFailures >= MAX_SUPPLY_WITHDRAW_FAILURES) {
+                supplyWithdrawFailures = 0;
+                String what = "The anvil supply at " + openingPosition
+                    + " refused " + MAX_SUPPLY_WITHDRAW_FAILURES + " withdrawal(s); reopening it in a moment";
+                warn("Auto-enchant: {}", what);
+                setWorkflowStatus(what);
+                awaitRestockUntil(System.currentTimeMillis() + MISSING_CONTAINER_MIN_MS);
+                if (openContainerId() != 0) closeContainer(State.AWAIT_RESTOCK); else state = State.AWAIT_RESTOCK;
+                return;
+            }
             setWorkflowStatus("The item in the supply container at " + openingPosition + " was not transferred");
             state = State.RESTOCK_ANVIL_TAKE;
         }
