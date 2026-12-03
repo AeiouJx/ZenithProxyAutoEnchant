@@ -57,6 +57,8 @@ public class AutoEnchantCommand extends Command {
                 "killWindow <ticks>",
                 "killGap <ticks>",
                 "killMinKills <kills>",
+                "repair on/off",
+                "repairTimeout <seconds>",
                 "scan",
                 "scanRange <horizontal> <vertical>",
                 "anvilRestock <stacks>",
@@ -546,6 +548,26 @@ public class AutoEnchantCommand extends Command {
                         ? "0 - every window runs its full duration"
                         : kills + " silverfish")
                     .addField("Applies", "kill experience source only", false);
+                return OK;
+            })))
+            .then(literal("repair").then(argument("toggle", toggle()).executes(c -> {
+                // Mending repair pass before a batch is unloaded: each damaged finished product goes into the
+                // offhand in turn while KillAura clears the exp spot, then the batch leaves at full durability.
+                PLUGIN_CONFIG.repairMendingBeforeUnload = getToggle(c, "toggle");
+                c.getSource().getEmbed()
+                    .title("Mending Repair Before Unload " + toggleStrCaps(PLUGIN_CONFIG.repairMendingBeforeUnload))
+                    .addField("Applies", "finished products carrying Mending that are damaged; the BOT's AutoTotem "
+                        + "and AutoMend are switched off for the pass", false);
+                return OK;
+            })))
+            .then(literal("repairTimeout").then(argument("seconds", integer(10, 3600)).executes(c -> {
+                long seconds = getInteger(c, "seconds");
+                PLUGIN_CONFIG.repairMendingTimeoutSeconds = seconds;
+                c.getSource().getEmbed()
+                    .title("Repair Timeout Set")
+                    .addField("Per piece", seconds + "s", true)
+                    .addField("Applies", "a piece that gains no durability for 30s is skipped; two in a row end "
+                        + "the pass and the batch is unloaded as it is", false);
                 return OK;
             })))
             .then(literal("anvilRestock")

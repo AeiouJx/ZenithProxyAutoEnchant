@@ -41,6 +41,7 @@ Start with `enabled` off and a test world: this plugin moves real items through 
 - `autoEnchant set <id> outputEnchants add|del|clear|list`
 - `autoEnchant batchSize <n>`, `batchOrder <row|step>`
 - `autoEnchant experienceSource <none|kill|exp>`, `killWindow <ticks>`, `killGap <ticks>`, `killMinKills <n>`, `ExpFarmSpot <x> <y> <z>`
+- `autoEnchant repair on|off`, `repairTimeout <seconds>`
 - `autoEnchant grindstone <x> <y> <z>`, `anvil <x> <y> <z>`, `anvilChest <x> <y> <z>`, `craftingTable <x> <y> <z>`, `anvilRestock <stacks>`
 - `autoEnchant scanRange <horizontal> <vertical>`
 - `autoEnchant actionDelay|restartDelay|openRetry|waitForInteractTimeout <ticks>`
@@ -52,7 +53,7 @@ Start with `enabled` off and a test world: this plugin moves real items through 
 
 ## How it works, in one paragraph
 
-A batch is topped up to `batchSize` counting every piece already carried. All pieces are compared with the template first, and those carrying anything outside it are ground blank in a single grindstone window. Books are then withdrawn per step of the wiki merge tree — only the enchantment types the batch's current step still needs, at most `free slots - 1`, one whole type or none. Every merge is checked against the server's preview (cost, result enchantments, name); a piece that cannot be aligned with the tree goes to the semi-finished side instead of being re-ordered by hand. XP comes from the proxy's KillAura in short kill windows, and only its `enabled` flag is touched. A workflow that has nothing to do — a missing book chest, an empty pickup chest, every job waiting for a book — keeps the aura on and clears the mobs at the exp spot until the wait is over. Finished pieces stay in the bag until the batch is done and are then unloaded in one pass.
+A batch is topped up to `batchSize` counting every piece already carried. All pieces are compared with the template first, and those carrying anything outside it are ground blank in a single grindstone window. Books are then withdrawn per step of the wiki merge tree — only the enchantment types the batch's current step still needs, at most `free slots - 1`, one whole type or none. Every merge is checked against the server's preview (cost, result enchantments, name); a piece that cannot be aligned with the tree goes to the semi-finished side instead of being re-ordered by hand. XP comes from the proxy's KillAura in short kill windows, and only its `enabled` flag is touched. A workflow that has nothing to do — a missing book chest, an empty pickup chest, every job waiting for a book — keeps the aura on and clears the mobs at the exp spot until the wait is over. Finished pieces stay in the bag until the batch is done; damaged ones carrying Mending are then swapped through the offhand one at a time while the aura clears the exp spot (`repair on`, `repairTimeout`), so the batch is unloaded repaired in one pass. The bot's own AutoTotem and AutoMend are switched off for that pass and handed back after it.
 
 The reasoning behind these rules, the measured numbers (15.4 s per piece, where the time goes, why an open click sometimes needs a retry) and the full state machine are in [design.md](design.md).
 

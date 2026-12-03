@@ -13,6 +13,7 @@ import com.zenith.feature.inventory.InventoryActionRequest;
 import com.zenith.feature.inventory.actions.ClickItem;
 import com.zenith.feature.inventory.actions.CloseContainer;
 import com.zenith.feature.inventory.actions.DropItem;
+import com.zenith.feature.inventory.actions.MoveToHotbarSlot;
 import com.zenith.feature.inventory.actions.PlaceRecipe;
 import com.zenith.feature.inventory.actions.RenameItem;
 import com.zenith.feature.inventory.actions.ShiftClick;
@@ -28,10 +29,13 @@ import com.zenith.mc.enchantment.EnchantmentRegistry;
 import com.zenith.mc.item.ContainerTypeInfoRegistry;
 import com.zenith.mc.item.ItemRegistry;
 import com.zenith.module.api.Module;
+import com.zenith.module.impl.AutoMend;
+import com.zenith.module.impl.AutoTotem;
 import com.zenith.module.impl.KillAura;
 import com.zenith.network.client.ClientSession;
 import com.zenith.network.codec.PacketHandlerCodec;
 import com.zenith.network.codec.PacketHandlerStateCodec;
+import com.zenith.util.ItemUtil;
 import com.zenith.util.RequestFuture;
 import com.zenith.util.math.MathHelper;
 import com.zenith.util.timer.Timer;
@@ -40,10 +44,12 @@ import dev.zenithproxy.autoenchant.BuildConstants;
 import org.example.AutoEnchantConfig;
 import org.example.AutoEnchantPlugin;
 import org.geysermc.mcprotocollib.protocol.data.ProtocolState;
+import org.geysermc.mcprotocollib.protocol.data.game.entity.EquipmentSlot;
 import org.geysermc.mcprotocollib.protocol.data.game.entity.metadata.MetadataTypes;
 import org.geysermc.mcprotocollib.protocol.data.game.entity.type.EntityType;
 import org.geysermc.mcprotocollib.protocol.data.game.inventory.ClickItemAction;
 import org.geysermc.mcprotocollib.protocol.data.game.inventory.ContainerType;
+import org.geysermc.mcprotocollib.protocol.data.game.inventory.MoveToHotbarAction;
 import org.geysermc.mcprotocollib.protocol.data.game.inventory.ShiftClickItemAction;
 import org.geysermc.mcprotocollib.protocol.data.game.item.ItemStack;
 import org.geysermc.mcprotocollib.protocol.data.game.recipe.display.ShapedCraftingRecipeDisplay;
@@ -223,6 +229,60 @@ public class AutoEnchantModule extends Module {
      */
     private volatile long restockDeadlineMs;
 
+    // ---- Pre-unload Mending repair (see State.BATCH_REPAIR) -------------------------------------
+    /** Enchantment short id the repair pass looks for on a finished piece. */
+    private static final String MENDING_ENCHANT = "mending";
+    /**
+     * Longest a piece may sit in the offhand without gaining a single point of durability. Two such pieces in a row
+     * mean the exp spot is not producing XP at all, so the pass ends instead of timing out ten times over.
+     */
+    private static final long REPAIR_NO_PROGRESS_MS = 30_000L;
+    /** How long one offhand swap may take before it is re-sent, and how many times it is re-sent in total. */
+    private static final long REPAIR_SWAP_RETRY_MS = 2_000L;
+    private static final int REPAIR_SWAP_ATTEMPTS = 3;
+    private enum RepairPhase { IDLE, GO_TO_SPOT, SEARCH, SWAP_IN, REPAIR, SWAP_OUT }
+    /** True while the repair pass owns the offhand and the aura. */
+    private boolean repairing;
+    /** Repairs have been attempted for the current batch; the pass is never re-run for the same batch. */
+    private boolean batchRepairDone;
+    private RepairPhase repairPhase = RepairPhase.IDLE;
+    /** Bag slot of the piece currently handled by the pass, or -1. */
+    private int repairSlot = -1;
+    /** The piece that was swapped into the offhand, kept for identity checks while it mends. */
+    private ItemStack repairPiece;
+    /** Offhand stack captured at pass start (normally the totem); every piece is swapped back against it. */
+    private ItemStack repairOffhandOriginal;
+    /** Slot already handled in this pass, so a skipped piece is not picked again. */
+    private final Set<Integer> repairHandledSlots = new HashSet<>();
+    private int repairSwapAttempts;
+    private long repairSwapSentAt;
+    /** Slot sent in the current swap. The swap-out normally reuses it, so the piece goes back where it came from. */
+    private int repairSwapTarget = -1;
+    /** Walk to the exp spot before the first swap: the aura only mends anything where the mobs are. */
+    private volatile PathingRequestFuture repairSpotPath;
+    private volatile long repairSpotPathAt;
+    private int repairSpotAttempts;
+    /** When the current piece went into the offhand and the damage it had then. */
+    private long repairPieceStartedAt;
+    /** Last damage seen, so a piece that stops mending is recognised instead of waiting for the hard timeout. */
+    private int repairLastDamage;
+    private long repairLastProgressAt;
+    private int repairNoProgressPieces;
+    private boolean repairSkippedPiece;
+    /** Set when the pass should end after the current piece is swapped back (an empty exp spot). */
+    private boolean repairStopAfterSwapOut;
+    /** Pieces actually repaired and pieces repaired in total, for the summary line. */
+    private int repairPieceCount;
+    private long repairPassStartedAt;
+    /** AutoTotem/AutoMend settings captured while the pass switches them off. */
+    private boolean autoTotemRepairOwned;
+    private boolean autoTotemRepairSetting;
+    private boolean autoMendRepairOwned;
+    private boolean autoMendRepairSetting;
+    /** KillAura's weapon switch is paused too: it moves bag items, and the pass depends on the swapped slot. */
+    private boolean killAuraSwitchWeaponRepairOwned;
+    private boolean killAuraSwitchWeaponRepairSetting;
+
     @Override
     public boolean enabledSetting() {
         return PLUGIN_CONFIG.enabled;
@@ -288,6 +348,9 @@ public class AutoEnchantModule extends Module {
         idleKillActive = false;
         restockDeadlineMs = 0;
         switchKillAura(false);
+        // A reset (session stop, module disable, config reload) must hand back anything the repair pass borrowed:
+        // the state machine guard only runs while ticks do.
+        if (repairing) abortRepairPass("the BOT session was reset");
         xpInterrupted = false;
         abort();
         // Batch markers are per-session: stale counts from a previous run would hand fresh-item treatment to pieces
@@ -2106,6 +2169,11 @@ public class AutoEnchantModule extends Module {
          * window. Only then does the batch move on to its books and anvil merges.
          */
         BATCH_GRIND,
+        /**
+         * Pre-unload repair pass: a batch with no unfinished piece left puts each damaged Mending product into the
+         * offhand in turn and lets the exp spot mend it before the whole batch is unloaded in one trip.
+         */
+        BATCH_REPAIR,
         RESTOCK_ANVIL_GO_TO_CHEST,
         RESTOCK_ANVIL_WITHDRAW,
         RESTOCK_ANVIL_AWAIT_WITHDRAW,
@@ -2710,6 +2778,10 @@ public class AutoEnchantModule extends Module {
     /** One iteration of the state machine; {@link #tick()} only wraps it with the transition trace. */
     private void tickStateMachine() {
         if (!AutoEnchantPlugin.PLUGIN_CONFIG.enabled) return;
+        // The repair pass owns the offhand, AutoTotem/AutoMend and (while a piece mends) the aura. If anything moved
+        // the workflow out of BATCH_REPAIR without finishing it - a death, a queue, a reset, an error path - hand
+        // those settings back before the rest of the machine runs, otherwise the BOT would keep the totem off.
+        if (repairing && state != State.BATCH_REPAIR) abortRepairPass("the workflow left the repair step");
         var player = CACHE.getPlayerCache().getThePlayer();
         if (player == null || !player.isAlive() || Proxy.getInstance().isInQueue()) {
             // Same contract as the trader: a queued or dead client cannot own a window, so the
@@ -2807,6 +2879,7 @@ public class AutoEnchantModule extends Module {
                 case RESTOCK_INPUT_AWAIT_WITHDRAW -> verifyInputTransfer();
                 case CLOSE_INPUT -> closeContainer(failureReason != null ? State.POST_ENCHANT : State.BATCH_GRIND);
                 case BATCH_GRIND -> beginBatchGrind();
+                case BATCH_REPAIR -> tickBatchRepair();
                 case EVAL_UNCHANT -> prepareGrindstone();
                 case GRINDSTONE_AWAIT_INTERACT -> handleGrindstoneWindow();
                 case GRINDSTONE_INSERT -> insertIntoGrindstone();
@@ -2899,8 +2972,11 @@ public class AutoEnchantModule extends Module {
                 state = State.AWAIT_RESTOCK;
                 return;
             }
-            // No unfinished piece of the batch is left. Send its finished products to the unload chest together;
-            // if none are left either (dropped/failed piece), release the latch so the next batch can be fetched.
+            // No unfinished piece of the batch is left. Repair the finished products that are damaged and carry
+            // Mending first (one trip to the exp spot instead of a hand repair later), then send the whole batch to
+            // the unload chest together; if none are left either (dropped/failed piece), release the latch so the
+            // next batch can be fetched.
+            if (startBatchRepairIfNeeded()) return;
             if (!beginBatchUnload()) closeBatch();
             return;
         }
@@ -7398,6 +7474,9 @@ public class AutoEnchantModule extends Module {
         if (job == null || batchJob == job) return;
         batchJob = job;
         batchAbandoned = false;
+        // A new batch gets its own single pre-unload repair pass.
+        batchRepairDone = false;
+        repairHandledSlots.clear();
         tracedFrontier = -1;
         batchPieces = countCarriedBatchPieces();
         if (batchPieces == 0) {
@@ -7459,6 +7538,11 @@ public class AutoEnchantModule extends Module {
             target = job;
             targetEnchants = wanted;
             openBatch(job);
+            if (startBatchRepairIfNeeded()) {
+                trace("orphan batch adopted: {} finished piece(s) of {} were left in the bag without a batch record; "
+                    + "repairing its damaged Mending pieces before unloading them", finished, job.displayName());
+                return true;
+            }
             if (beginBatchUnload()) {
                 trace("orphan batch adopted: {} finished piece(s) of {} were left in the bag without a batch record; "
                     + "unloading them before fetching new input", finished, job.displayName());
@@ -7482,6 +7566,8 @@ public class AutoEnchantModule extends Module {
         recordBatchDone();
         batchJob = null;
         batchPieces = 0;
+        batchRepairDone = false;
+        repairHandledSlots.clear();
         tracedFrontier = -1;
     }
 
@@ -7557,6 +7643,511 @@ public class AutoEnchantModule extends Module {
         trace("batch unload: depositing {} finished piece(s) of {} together", finished.size(), batchJob.displayName());
         state = State.POST_ENCHANT;
         return true;
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Pre-unload Mending repair. A finished batch is delivered at full durability instead of leaving a
+    // field repair to the operator: each damaged Mending product goes into the offhand in turn while the
+    // BOT's own KillAura clears the exp spot, and the XP collected there mends it. One piece is handled at
+    // a time and always swapped back into the same slot, so the bag order the unload trip relies on does
+    // not change. AutoTotem and AutoMend are switched off for the pass - both would otherwise fight for
+    // the offhand (a totem on low health, or AutoMend picking its own piece between two swaps).
+    // ---------------------------------------------------------------------------------------------
+
+    /**
+     * Called when a recorded batch has no unfinished piece left, right before its finished products are unloaded.
+     * Starts the batch's one repair pass when something needs mending and reports whether the caller must wait.
+     *
+     * @return true when the repair pass owns the workflow; the caller must not start the unload this tick
+     */
+    private boolean startBatchRepairIfNeeded() {
+        if (batchJob == null || batchRepairDone) return false;
+        if (repairing) {
+            // Reaching the entry point while the pass is still marked running means an earlier tick left it without
+            // finishing (a death, a queue, a reset, an error path). Hand the settings back and let the unload run.
+            abortRepairPass("the repair pass was interrupted");
+            return false;
+        }
+        if (!PLUGIN_CONFIG.repairMendingBeforeUnload) {
+            batchRepairDone = true;
+            return false;
+        }
+        if (openContainerId() != 0) return false;
+        if (MODULE.get(KillAura.class) == null) {
+            // The pass is nothing but fighting: without the aura the pieces would only time out one after another.
+            batchRepairDone = true;
+            return false;
+        }
+        if (findRepairCandidate() < 0) {
+            batchRepairDone = true;
+            return false;
+        }
+        var player = CACHE.getPlayerCache().getThePlayer();
+        if (player != null && player.getHealth() < MIN_HEALTH) {
+            // Low health with a totem in the offhand is no time to take the totem out; the batch is unloaded as it
+            // is and the next batch gets its repair pass.
+            batchRepairDone = true;
+            return false;
+        }
+        beginRepairPass();
+        return true;
+    }
+
+    /** True when a finished product of the batch carries Mending and is still damaged. */
+    private boolean isRepairableBatchPiece(ItemStack stack) {
+        if (stack == null || batchJob == null) return false;
+        if (runnableJobFor(stack).orElse(null) != batchJob) return false;
+        // Cursed pieces are kept exactly as they are ("never touched"), and only what the unload trip will take is
+        // repaired: a half-finished piece is not touched here either.
+        if (isCursedPiece(stack)) return false;
+        if (!isDeliverable(batchJob, stack)) return false;
+        if (!readEnchants(stack, false).containsKey(MENDING_ENCHANT)) return false;
+        return ItemUtil.getDamageValue(stack) > 0;
+    }
+
+    /** First bag slot holding a repairable piece the pass has not handled yet, or -1. */
+    private int findRepairCandidate() {
+        for (int slot = 9; slot <= 44; slot++) {
+            if (repairHandledSlots.contains(slot)) continue;
+            if (isRepairableBatchPiece(playerItem(slot))) return slot;
+        }
+        return -1;
+    }
+
+    private int countRepairCandidates() {
+        int count = 0;
+        for (int slot = 9; slot <= 44; slot++) if (isRepairableBatchPiece(playerItem(slot))) count++;
+        return count;
+    }
+
+    private void beginRepairPass() {
+        repairing = true;
+        batchRepairDone = false;
+        repairHandledSlots.clear();
+        resetCurrentRepairPiece();
+        repairNoProgressPieces = 0;
+        repairStopAfterSwapOut = false;
+        repairPieceCount = 0;
+        repairPassStartedAt = System.currentTimeMillis();
+        // AutoTotem stays on while the BOT walks to the spot: the pass only needs the offhand once it is standing in
+        // the farm. It is switched off (and the offhand captured) in tickRepairSpot, right before the first swap.
+        switchKillAura(false);
+        repairPhase = RepairPhase.GO_TO_SPOT;
+        repairSpotPath = null;
+        repairSpotAttempts = 0;
+        state = State.BATCH_REPAIR;
+        int candidates = countRepairCandidates();
+        setWorkflowStatus("Repairing " + candidates + " damaged Mending piece(s) at the exp spot before the unload");
+        trace("[trace] repair pass started: {} damaged Mending piece(s) to mend", candidates);
+    }
+
+    /** One tick of the repair pass. */
+    private void tickBatchRepair() {
+        if (!repairing) { state = State.ENTRYPOINT; return; }
+        if (openContainerId() != 0) {
+            // MoveToHotbarSlot only targets the offhand while no container is open (containerId 0). Close a stray
+            // window with a raw packet instead of the click queue, which would move the workflow out of this state.
+            var closePacket = new CloseContainer().packet();
+            if (closePacket != null) sendClientPacketAsync(closePacket);
+            return;
+        }
+        var player = CACHE.getPlayerCache().getThePlayer();
+        if (player == null) { abortRepairPass("BOT player data unavailable"); return; }
+        if (!player.isAlive()) { abortRepairPass("the BOT died"); return; }
+        if (player.getHealth() < MIN_HEALTH) {
+            checkRepairHealth(player.getHealth());
+            if (!repairing) return;
+        }
+        switch (repairPhase) {
+            case GO_TO_SPOT -> tickRepairSpot();
+            case SEARCH -> beginRepairSearch();
+            case SWAP_IN -> tickRepairSwapIn();
+            case REPAIR -> tickRepairPiece();
+            case SWAP_OUT -> tickRepairSwapOut();
+            default -> finishRepairPass("nothing left to repair");
+        }
+    }
+
+    /**
+     * Walks to the exp spot before the first swap. KillAura can only mend a piece where the mobs are, so swapping one
+     * in while the BOT still stands at a book chest would only burn its per-piece timeout.
+     */
+    private void tickRepairSpot() {
+        if (atExpSpot()) {
+            // AutoTotem is only taken out of the way now, when the BOT stands in the farm and the first swap is
+            // about to happen. The offhand is read after the module stopped, so the totem it left there is what the
+            // pieces are swapped back against.
+            disableRepairModules();
+            ItemStack originalOffhand = offhandItem();
+            repairOffhandOriginal = originalOffhand == null ? null : originalOffhand.clone();
+            repairSpotPath = null;
+            repairSpotAttempts = 0;
+            repairPhase = RepairPhase.SEARCH;
+            trace("[trace] repair: at the exp spot; AutoTotem/AutoMend disabled for the pass, offhand holds {}",
+                repairOffhandOriginal == null ? "nothing" : describeItem(repairOffhandOriginal));
+            return;
+        }
+        BlockPos spot = PLUGIN_CONFIG.ExpFarmSpot;
+        long now = System.currentTimeMillis();
+        if (repairSpotPath != null && repairSpotPath.isCompleted()) {
+            boolean accepted = repairSpotPath.isAccepted();
+            repairSpotPath = null;
+            if (!accepted || ++repairSpotAttempts >= MAX_KILL_SPOT_ATTEMPTS) {
+                warn("Auto-enchant could not reach the exp spot {},{},{} to mend the batch; unloading it as it is",
+                    spot.x(), spot.y(), spot.z());
+                finishRepairPass("the exp spot is unreachable");
+                return;
+            }
+        }
+        if (repairSpotPath == null) {
+            repairSpotPath = BARITONE.pathTo(spot.x(), spot.y(), spot.z());
+            repairSpotPathAt = now;
+            setWorkflowStatus("Walking to the exp spot " + spot + " to mend the batch before the unload");
+            return;
+        }
+        if (now - repairSpotPathAt > KILL_SPOT_TIMEOUT_MS) {
+            repairSpotPath = null;
+            warn("Auto-enchant did not reach the exp spot {},{},{} within {}s; unloading the batch as it is",
+                spot.x(), spot.y(), spot.z(), KILL_SPOT_TIMEOUT_MS / 1000);
+            finishRepairPass("the exp spot is unreachable");
+        }
+    }
+
+    /**
+     * Takes the totem out of the offhand for nothing but XP. When health drops into auto-totem territory the piece is
+     * swapped straight back and the pass ends, so the BOT never fights on low health without its totem.
+     */
+    private void checkRepairHealth(float health) {
+        switch (repairPhase) {
+            case REPAIR -> {
+                repairStopAfterSwapOut = true;
+                skipCurrentRepair("health dropped to " + (int) health);
+            }
+            case SWAP_IN -> {
+                if (offhandHoldsCurrentPiece()) {
+                    repairSkippedPiece = true;
+                    repairStopAfterSwapOut = true;
+                    beginRepairSwapOut("health dropped to " + (int) health);
+                } else {
+                    abortRepairPass("health dropped to " + (int) health);
+                }
+            }
+            case SWAP_OUT -> repairStopAfterSwapOut = true;
+            default -> abortRepairPass("health dropped to " + (int) health);
+        }
+    }
+
+    /** Picks the next piece and sends its offhand swap; a piece that leaves the bag in the meantime is skipped. */
+    private void beginRepairSearch() {
+        int slot = findRepairCandidate();
+        if (slot < 0) { finishRepairPass("every damaged Mending piece was handled"); return; }
+        ItemStack stack = playerItem(slot);
+        if (stack == null) { repairHandledSlots.add(slot); return; }
+        repairSlot = slot;
+        repairSwapTarget = slot;
+        repairPiece = stack.clone();
+        repairSkippedPiece = false;
+        repairSwapAttempts = 0;
+        repairSwapSentAt = System.currentTimeMillis();
+        repairPhase = RepairPhase.SWAP_IN;
+        // The aura stays off during swaps: KillAura's weapon switch moves items between bag slots, and the piece we
+        // just captured would then no longer be at repairSlot.
+        switchKillAura(false);
+        setWorkflowStatus("Swapping " + describeItem(stack) + " into the offhand for repair");
+        if (!sendRepairSwap("into the offhand")) {
+            warn("Auto-enchant could not swap {} into the offhand", describeItem(stack));
+            repairHandledSlots.add(slot);
+            resetCurrentRepairPiece();
+            repairPhase = RepairPhase.SEARCH;
+        }
+    }
+
+    private void tickRepairSwapIn() {
+        ItemStack off = offhandItem();
+        if (repairPiece != null && off != null && sameStackIdentity(repairPiece, off)) {
+            int damage = ItemUtil.getDamageValue(off);
+            if (damage <= 0) {
+                beginRepairSwapOut("it was already at full durability");
+                return;
+            }
+            repairLastDamage = damage;
+            repairPieceStartedAt = System.currentTimeMillis();
+            repairLastProgressAt = repairPieceStartedAt;
+            repairPhase = RepairPhase.REPAIR;
+            switchKillAura(true);
+            setWorkflowStatus("Mending " + describeItem(off) + " at the exp spot: " + damage + " damage left");
+            trace("[trace] repair: {} is in the offhand with {} damage left", describeItem(off), damage);
+            return;
+        }
+        if (System.currentTimeMillis() - repairSwapSentAt > REPAIR_SWAP_RETRY_MS) {
+            if (++repairSwapAttempts >= REPAIR_SWAP_ATTEMPTS) {
+                warn("Auto-enchant could not get {} into the offhand after {} attempts",
+                    repairPiece == null ? "the Mending piece" : describeItem(repairPiece), repairSwapAttempts);
+                repairHandledSlots.add(repairSlot);
+                resetCurrentRepairPiece();
+                repairPhase = RepairPhase.SEARCH;
+                return;
+            }
+            // A retry only makes sense while the piece is still at the slot the first swap addressed; if something
+            // moved it, swapping that slot again would take an unrelated item.
+            if (repairPiece == null || playerItem(repairSlot) == null
+                || !sameStackIdentity(repairPiece, playerItem(repairSlot))) {
+                abortRepairPass("the piece moved out of its slot before it reached the offhand");
+                return;
+            }
+            sendRepairSwap("into the offhand (retry " + repairSwapAttempts + ")");
+            repairSwapSentAt = System.currentTimeMillis();
+        }
+    }
+
+    private void tickRepairPiece() {
+        ItemStack off = offhandItem();
+        if (repairPiece == null || off == null || !sameStackIdentity(repairPiece, off)) {
+            abortRepairPass("the offhand no longer holds the piece being repaired");
+            return;
+        }
+        int damage = ItemUtil.getDamageValue(off);
+        if (damage <= 0) { beginRepairSwapOut("repaired"); return; }
+        long now = System.currentTimeMillis();
+        if (damage != repairLastDamage) {
+            repairLastDamage = damage;
+            repairLastProgressAt = now;
+            repairNoProgressPieces = 0;
+            setWorkflowStatus("Mending " + describeItem(off) + " at the exp spot: " + damage + " damage left");
+        }
+        if (now - repairLastProgressAt > REPAIR_NO_PROGRESS_MS) {
+            // A piece can sit in the offhand with the aura on and gain nothing when the farm is empty. Move on after
+            // a short grace instead of paying the full per-piece timeout; two such pieces end the pass.
+            repairNoProgressPieces++;
+            if (repairNoProgressPieces >= 2) repairStopAfterSwapOut = true;
+            skipCurrentRepair("no durability gained in " + secs(REPAIR_NO_PROGRESS_MS)
+                + " (still " + damage + " damage left)");
+            return;
+        }
+        if (now - repairPieceStartedAt > repairTimeoutMs()) {
+            skipCurrentRepair("timed out after " + secs(now - repairPieceStartedAt)
+                + " with " + damage + " damage left");
+        }
+    }
+
+    private void tickRepairSwapOut() {
+        ItemStack off = offhandItem();
+        if (sameOffhandItem(repairOffhandOriginal, off)) {
+            if (repairSkippedPiece) {
+                trace("[trace] repair: {} parked with damage left", repairPiece == null ? "piece" : describeItem(repairPiece));
+            } else {
+                repairPieceCount++;
+                trace("[trace] repair: {} mended", repairPiece == null ? "piece" : describeItem(repairPiece));
+            }
+            repairHandledSlots.add(repairSlot);
+            boolean stop = repairStopAfterSwapOut;
+            resetCurrentRepairPiece();
+            repairStopAfterSwapOut = false;
+            if (stop) { finishRepairPass("the pass was stopped before the next piece"); return; }
+            repairPhase = RepairPhase.SEARCH;
+            return;
+        }
+        if (System.currentTimeMillis() - repairSwapSentAt > REPAIR_SWAP_RETRY_MS) {
+            if (++repairSwapAttempts >= REPAIR_SWAP_ATTEMPTS) {
+                abortRepairPass("the offhand piece could not be swapped back");
+                return;
+            }
+            int target = findOffhandOriginalSlot();
+            if (target >= 0) repairSwapTarget = target;
+            sendRepairSwap("back out of the offhand (retry " + repairSwapAttempts + ")");
+            repairSwapSentAt = System.currentTimeMillis();
+        }
+    }
+
+    /**
+     * Swaps the offhand piece back out. The piece's own slot is the target, so the bag order is restored exactly. Only
+     * when that slot no longer holds the original offhand item - something else moved it - is the item searched for
+     * again, instead of swapping an unrelated stack into the offhand.
+     */
+    private void beginRepairSwapOut(String why) {
+        repairSwapAttempts = 0;
+        repairSwapSentAt = System.currentTimeMillis();
+        repairPhase = RepairPhase.SWAP_OUT;
+        switchKillAura(false);
+        repairSwapTarget = repairSlot;
+        if (repairSlot < 9 || repairSlot > 44 || !sameOffhandItem(repairOffhandOriginal, playerItem(repairSlot))) {
+            int moved = findOffhandOriginalSlot();
+            if (moved >= 0) repairSwapTarget = moved;
+        }
+        trace("[trace] repair: swapping slot {} back out ({})", repairSwapTarget, why);
+        if (!sendRepairSwap("back out of the offhand")) {
+            abortRepairPass("the offhand swap packet could not be built");
+        }
+    }
+
+    /** Slot currently holding a stack that identifies with the original offhand item, or -1. */
+    private int findOffhandOriginalSlot() {
+        if (repairOffhandOriginal == null) return -1;
+        for (int slot = 9; slot <= 44; slot++) {
+            if (sameStackIdentity(repairOffhandOriginal, playerItem(slot))) return slot;
+        }
+        return -1;
+    }
+
+    private void skipCurrentRepair(String reason) {
+        warn("Auto-enchant could not fully repair {}: {}",
+            repairPiece == null ? "a Mending piece" : describeItem(repairPiece), reason);
+        repairSkippedPiece = true;
+        if (offhandHoldsCurrentPiece()) {
+            beginRepairSwapOut(reason);
+        } else {
+            // Nothing to put back; the pass no longer knows where the piece is, so stop instead of swapping blindly.
+            abortRepairPass("the Mending piece left the offhand");
+        }
+    }
+
+    private boolean offhandHoldsCurrentPiece() {
+        return repairPiece != null && sameStackIdentity(repairPiece, offhandItem());
+    }
+
+    private ItemStack offhandItem() {
+        return CACHE.getPlayerCache().getEquipment(EquipmentSlot.OFF_HAND);
+    }
+
+    /** Identity comparison that also treats two empty stacks as equal (the offhand is null when empty). */
+    private boolean sameOffhandItem(ItemStack expected, ItemStack actual) {
+        if (expected == null || actual == null) return expected == null && actual == null;
+        return sameStackIdentity(expected, actual);
+    }
+
+    /**
+     * Sends one offhand swap. Uses a raw packet like AutoTotem: the workflow is parked, no inventory action is in
+     * flight, and going through the click queue would let a queue rejection drag the state machine out of the pass.
+     */
+    private boolean sendRepairSwap(String where) {
+        if (repairSwapTarget < 9 || repairSwapTarget > 44) return false;
+        var packet = new MoveToHotbarSlot(repairSwapTarget, MoveToHotbarAction.OFF_HAND).packet();
+        if (packet == null) return false;
+        sendClientPacketAsync(packet);
+        trace("[trace] repair: slot {} swapped {}", repairSwapTarget, where);
+        return true;
+    }
+
+    private long repairTimeoutMs() {
+        return Math.max(10L, PLUGIN_CONFIG.repairMendingTimeoutSeconds) * 1000L;
+    }
+
+    private void resetCurrentRepairPiece() {
+        repairSlot = -1;
+        repairSwapTarget = -1;
+        repairPiece = null;
+        repairSwapAttempts = 0;
+        repairSkippedPiece = false;
+        repairLastDamage = 0;
+        repairPieceStartedAt = 0;
+        repairLastProgressAt = 0;
+    }
+
+    /** Ends a finished pass: nothing is in the offhand and every piece was swapped back. */
+    private void finishRepairPass(String reason) {
+        switchKillAura(false);
+        restoreRepairModules();
+        repairing = false;
+        batchRepairDone = true;
+        repairPhase = RepairPhase.IDLE;
+        repairSpotPath = null;
+        repairSpotAttempts = 0;
+        repairHandledSlots.clear();
+        resetCurrentRepairPiece();
+        repairNoProgressPieces = 0;
+        repairStopAfterSwapOut = false;
+        long ms = Math.max(0L, System.currentTimeMillis() - repairPassStartedAt);
+        trace("[trace] repair pass finished: {} piece(s) mended in {} ({})", repairPieceCount, secs(ms), reason);
+        if (repairPieceCount > 0) {
+            info("Auto-enchant mended {} piece(s) at the exp spot before unloading the batch", repairPieceCount);
+        }
+        // Back to the entry point: the next tick sees batchRepairDone and opens the unload trip.
+        state = State.ENTRYPOINT;
+    }
+
+    /** Ends an interrupted pass, handing AutoTotem/AutoMend and the aura back before anything else runs. */
+    private void abortRepairPass(String reason) {
+        if (repairing) warn("Auto-enchant stopped the Mending repair pass: {}", reason);
+        switchKillAura(false);
+        // Best effort: a piece that is still in the offhand has to go back before the batch is unloaded, otherwise
+        // the unload scan (bag slots only) would leave it behind. The swap is a raw packet, exactly like the rest of
+        // the pass; AutoTotem is restored afterwards and puts the totem back. A container that is open at this point
+        // belongs to another step: slot ids would be reinterpreted in that window, so nothing is sent then.
+        if (openContainerId() == 0 && offhandHoldsCurrentPiece()) {
+            repairSwapTarget = repairSlot;
+            if (repairSlot < 9 || repairSlot > 44
+                || !sameOffhandItem(repairOffhandOriginal, playerItem(repairSlot))) {
+                int moved = findOffhandOriginalSlot();
+                if (moved >= 0) repairSwapTarget = moved;
+            }
+            if (!sendRepairSwap("back out of the offhand after the pass was interrupted")) {
+                warn("Auto-enchant left {} in the offhand: the swap-back packet could not be built",
+                    describeItem(offhandItem()));
+            }
+        }
+        restoreRepairModules();
+        repairing = false;
+        batchRepairDone = true;
+        repairPhase = RepairPhase.IDLE;
+        repairSpotPath = null;
+        repairSpotAttempts = 0;
+        repairHandledSlots.clear();
+        resetCurrentRepairPiece();
+        repairNoProgressPieces = 0;
+        repairStopAfterSwapOut = false;
+        if (state == State.BATCH_REPAIR) state = State.ENTRYPOINT;
+    }
+
+    /** Switches the BOT's own AutoTotem and AutoMend off, remembering the user's settings. */
+    private void disableRepairModules() {
+        AutoTotem autoTotem = MODULE.get(AutoTotem.class);
+        if (autoTotem != null && autoTotem.isEnabled()) {
+            autoTotemRepairSetting = CONFIG.client.extra.autoTotem.enabled;
+            autoTotemRepairOwned = true;
+            CONFIG.client.extra.autoTotem.enabled = false;
+            autoTotem.syncEnabledFromConfig();
+            trace("[trace] AutoTotem disabled for the repair pass");
+        }
+        AutoMend autoMend = MODULE.get(AutoMend.class);
+        if (autoMend != null && autoMend.isEnabled()) {
+            autoMendRepairSetting = CONFIG.client.extra.autoMend.enabled;
+            autoMendRepairOwned = true;
+            CONFIG.client.extra.autoMend.enabled = false;
+            autoMend.syncEnabledFromConfig();
+            trace("[trace] AutoMend disabled for the repair pass");
+        }
+        // KillAura's weapon switch moves items between bag slots while it fights. That is harmless during a normal
+        // kill window (the workflow re-scans), but the repair pass holds one slot for the offhand and the totem, so
+        // the switch is paused for the pass and handed back afterwards.
+        if (CONFIG.client.extra.killAura.switchWeapon) {
+            killAuraSwitchWeaponRepairSetting = true;
+            killAuraSwitchWeaponRepairOwned = true;
+            CONFIG.client.extra.killAura.switchWeapon = false;
+            trace("[trace] KillAura weapon switch paused for the repair pass");
+        }
+    }
+
+    /** Hands the user's own AutoTotem/AutoMend settings back after the pass. */
+    private void restoreRepairModules() {
+        if (autoTotemRepairOwned) {
+            autoTotemRepairOwned = false;
+            CONFIG.client.extra.autoTotem.enabled = autoTotemRepairSetting;
+            AutoTotem autoTotem = MODULE.get(AutoTotem.class);
+            if (autoTotem != null) autoTotem.syncEnabledFromConfig();
+            trace("[trace] AutoTotem restored to the user's setting: {}", autoTotemRepairSetting ? "on" : "off");
+        }
+        if (autoMendRepairOwned) {
+            autoMendRepairOwned = false;
+            CONFIG.client.extra.autoMend.enabled = autoMendRepairSetting;
+            AutoMend autoMend = MODULE.get(AutoMend.class);
+            if (autoMend != null) autoMend.syncEnabledFromConfig();
+            trace("[trace] AutoMend restored to the user's setting: {}", autoMendRepairSetting ? "on" : "off");
+        }
+        if (killAuraSwitchWeaponRepairOwned) {
+            killAuraSwitchWeaponRepairOwned = false;
+            CONFIG.client.extra.killAura.switchWeapon = killAuraSwitchWeaponRepairSetting;
+            trace("[trace] KillAura weapon switch restored: {}", killAuraSwitchWeaponRepairSetting);
+        }
     }
 
     /** First slot of the open container's top section holding the registry id, or -1. */

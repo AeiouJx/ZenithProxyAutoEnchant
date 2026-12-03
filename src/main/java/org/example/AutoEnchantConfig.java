@@ -114,6 +114,22 @@ public class AutoEnchantConfig {
      * timer. 0 makes every window run its full length.
      */
     public int killWindowMinKills = 2;
+    /**
+     * Repair finished Mending pieces before their batch is unloaded.
+     *
+     * <p>When a batch has no unfinished piece left, each finished product that carries Mending and is damaged is
+     * swapped into the offhand in turn while the BOT's own KillAura clears {@link #ExpFarmSpot}. The XP collected
+     * there mends the piece before it leaves the bag, so a batch is delivered at full durability instead of being
+     * repaired by hand later. The BOT's own AutoTotem and AutoMend are switched off for the duration - otherwise
+     * they would swap the piece back out of the offhand as soon as health drops or the piece reaches full durability.
+     */
+    public boolean repairMendingBeforeUnload = true;
+    /**
+     * Seconds one Mending piece may spend in the offhand before the repair pass gives up on it and moves to the next
+     * piece. A pass also ends early when two pieces in a row gain no durability at all, which is what an empty exp
+     * spot looks like.
+     */
+    public long repairMendingTimeoutSeconds = 300L;
 
     public int scanHorizontalBlocks = 8;
     public int scanVerticalBlocks = 8;
