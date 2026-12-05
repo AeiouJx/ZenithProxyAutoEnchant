@@ -356,6 +356,14 @@ public class AutoEnchantModule extends Module {
         // Batch markers are per-session: stale counts from a previous run would hand fresh-item treatment to pieces
         // that were already in the bag, and a stale latch would block every future fetch.
         restockBatch.clear();
+        pickupJunk.clear();
+        junkWithdraw.clear();
+        junkBagBefore = Map.of();
+        junkChestSlots = List.of();
+        junkOnlyPickup = false;
+        junkCleanupJob = null;
+        pickupJunkJob = null;
+        junkDepositCount = 0;
         closeBatch();
         enchantIterator.reset();
         resetEnchantCounter();
@@ -461,17 +469,30 @@ public class AutoEnchantModule extends Module {
         // to print the frames that were actually seen, including the empty ones.
         List<String> ignoredFrames = new ArrayList<>();
         double useRange = radius + 3.0;
-        // Frames just outside the sphere are reported too: a redstone-dust frame two blocks past the radius is
+        // The frame scan uses a box, not a sphere: scanHorizontalBlocks and scanVerticalBlocks are two independent
+        // limits, and folding them into one 3D radius silently dropped a frame that was within both - a template hung
+        // on a different level of the platform is exactly that case.
+        int vRadius = Math.max(1, Math.min(config.scanVerticalBlocks, 64));
+        double useVertical = vRadius + 3.0;
+        // Frames just outside the box are reported too: a redstone-dust frame two blocks past the radius is
         // indistinguishable from one that was never placed, and widening the range blindly would hide the setup error.
         double probeRange = useRange + 12.0;
+        double probeVertical = useVertical + 12.0;
+        var scanPlayer = CACHE.getPlayerCache().getThePlayer();
         for (Entity entity : CACHE.getEntityCache().getEntities().values()) {
             if (entity.getEntityType() != EntityType.ITEM_FRAME && entity.getEntityType() != EntityType.GLOW_ITEM_FRAME) continue;
-            double distance = Math.sqrt(entity.distanceSqTo(CACHE.getPlayerCache().getThePlayer()));
-            if (distance > probeRange) continue;
-            if (distance > useRange) {
+            double dx = entity.getX() - scanPlayer.getX();
+            double dz = entity.getZ() - scanPlayer.getZ();
+            double dy = entity.getY() - scanPlayer.getY();
+            double horizontal = Math.sqrt(dx * dx + dz * dz);
+            double vertical = Math.abs(dy);
+            if (horizontal > probeRange || vertical > probeVertical) continue;
+            if (horizontal > useRange || vertical > useVertical) {
                 ItemStack far = entity.getMetadataValue(8, MetadataTypes.ITEM, ItemStack.class);
-                if (ignoredFrames.size() < 16) ignoredFrames.add("too far (" + Math.round(distance * 10) / 10.0
-                    + "m, range " + (int) useRange + "m) " + (far == null ? "empty" : describeItem(far))
+                if (ignoredFrames.size() < 16) ignoredFrames.add("too far (" + Math.round(horizontal * 10) / 10.0
+                    + "m h/" + Math.round(vertical * 10) / 10.0
+                    + "m v, range " + (int) useRange + "m h/" + (int) useVertical + "m v) "
+                    + (far == null ? "empty" : describeItem(far))
                     + " frame " + entity.blockPos() + " (" + attachedText(entity.blockPos(), entity) + ")");
                 continue;
             }
@@ -2600,6 +2621,27 @@ public class AutoEnchantModule extends Module {
      */
     private final Map<String, Integer> restockBatch = new HashMap<>();
     /**
+     * Items withdrawn from a pickup chest that no configured job owns, keyed by identity and counted in items. They
+     * are not work: they stay in the bag and leave with the batch's single unload trip, which is what cleans a pickup
+     * chest that also collects junk. Only the amount the bag really gained is recorded, so an identical stack the BOT
+     * already carried is never swept into the deposit chest.
+     */
+    private final Map<String, Integer> pickupJunk = new LinkedHashMap<>();
+    /** Identities and item counts the current pickup withdrawal asked the chest for beyond the job pieces. */
+    private final Map<String, Integer> junkWithdraw = new LinkedHashMap<>();
+    /** Carried item amounts per identity just before the junk withdrawal, to tell what really arrived. */
+    private Map<String, Integer> junkBagBefore = Map.of();
+    /** Chest slots the current junk-only withdrawal was built for, empty again means the click landed. */
+    private List<Integer> junkChestSlots = List.of();
+    /** True while a pickup visit only cleans jobless items out of the chest (no job piece was taken). */
+    private boolean junkOnlyPickup;
+    /** The job whose pickup chest is being cleaned, kept across a null {@code target} until the batch is opened. */
+    private AutoEnchantConfig.Enchant junkCleanupJob;
+    /** The job that owned the last junk withdrawal, used to resolve the deposit chest after the batch closes. */
+    private AutoEnchantConfig.Enchant pickupJunkJob;
+    /** Jobless stacks that were part of the last unload, so they are not counted as finished job pieces. */
+    private int junkDepositCount;
+    /**
      * The job whose batch is currently open. Non-null from the moment a batch is recorded (pieces fetched from the
      * chest, or unfinished pieces already in the bag) until every piece of it has been enchanted and unloaded. While
      * it is set {@code beginInput} only resumes pieces of this job: no new fetch and no job rotation until the batch
@@ -2617,6 +2659,8 @@ public class AutoEnchantModule extends Module {
      * Set on the last piece of a batch; a normal single-piece unload stays identity-scoped.
      */
     private boolean batchUnload;
+    /** This unload carries only jobless pickup junk, so it must not be logged or counted as a finished piece. */
+    private boolean pickupCleanupUnload;
     /** Item id and carried-stack count captured before a restock withdrawal, used to size the batch. */
     private int restockItemId = -1;
     private int restockBefore;
@@ -2980,6 +3024,13 @@ public class AutoEnchantModule extends Module {
             if (!beginBatchUnload()) closeBatch();
             return;
         }
+        // Junk withdrawn from a pickup chest but not deposited yet (the batch it was collected for was evacuated
+        // before the unload). It belongs to no job, so it leaves on its own before any new work is fetched.
+        if (!pickupJunk.isEmpty()) {
+            AutoEnchantConfig.Enchant job = pickupJunkJob != null ? pickupJunkJob : target;
+            if (job == null) job = runnableJobs().isEmpty() ? null : runnableJobs().getFirst();
+            if (job != null) { beginPendingJunkUnload(job); return; }
+        }
         List<AutoEnchantConfig.Enchant> runnable = runnableJobs();
         if (runnable.isEmpty()) {
             setWorkflowStatus(configProblems().isEmpty()
@@ -3116,6 +3167,30 @@ public class AutoEnchantModule extends Module {
         }
         // No job in the rotation names one of these chests (should not happen); fall back to the first one.
         return chests.getFirst();
+    }
+
+    /** The runnable job whose pickup chest this is, so a cleanup trip is attributed to a real job and output chest. */
+    private AutoEnchantConfig.Enchant pickupChestJob(BlockPos chest) {
+        if (chest == null) return null;
+        for (AutoEnchantConfig.Enchant job : runnableJobs()) {
+            BlockPos pos = containerPosition(job, "input").orElse(null);
+            if (chest.equals(pos)) return job;
+        }
+        return null;
+    }
+
+    /**
+     * Chest slots that hold an item no configured job owns. A piece of an enabled-but-blocked job is not junk: it
+     * stays in the pickup chest until its job is runnable again, exactly like any other piece of that job.
+     */
+    private List<Integer> joblessSlots(int top) {
+        List<Integer> slots = new ArrayList<>();
+        for (int slot = 0; slot < top; slot++) {
+            ItemStack stack = openContainer().getItemStack(slot);
+            if (stack == null) continue;
+            if (jobFor(stack).isEmpty()) slots.add(slot);
+        }
+        return slots;
     }
 
     /**
@@ -3407,6 +3482,36 @@ public class AutoEnchantModule extends Module {
             break;
         }
         if (selected < 0) {
+            // No job piece, but the chest may still hold items that belong to no configured job. Leaving them there
+            // means the pickup chest never gets cleaned; they are withdrawn and leave through the deposit chest with
+            // the next batch unload. Pieces of a temporarily blocked job are deliberately NOT junk: they wait in the
+            // chest for the job that is set aside.
+            List<Integer> junk = joblessSlots(top);
+            if (!junk.isEmpty()) {
+                AutoEnchantConfig.Enchant job = pickupChestJob(openingPosition);
+                if (job == null) job = runnableJobs().isEmpty() ? null : runnableJobs().getFirst();
+                if (job != null) {
+                    target = job;
+                    targetEnchants = targetEnchantsOf(job);
+                    junkCleanupJob = job;
+                    junkOnlyPickup = true;
+                    junkWithdraw.clear();
+                    junkChestSlots = List.of();
+                    ItemStack first = openContainer().getItemStack(junk.getFirst());
+                    itemSnapshot = first == null ? null : first.clone();
+                    sourceSlot = junk.getFirst();
+                    origin = Origin.INPUT_CHEST;
+                    // Stay on this job: the cleanup trip is attributed to it and the batch it opens closes normally.
+                    enchantIterator.select(job);
+                    emptyPickupProbes.remove(openingPosition);
+                    emptyPickupUntil.remove(openingPosition);
+                    trace("pickup cleanup: {} jobless stack(s) in chest {} and no job piece; withdrawing them for the "
+                        + "deposit chest", junk.size(), openingPosition);
+                    setWorkflowStatus("Pickup chest holds no job piece; cleaning its jobless items");
+                    state = State.RESTOCK_INPUT_TAKE;
+                    return;
+                }
+            }
             // Nothing this chest can serve. The rotation moves on at once so the next chest (and the next job) gets its
             // turn; the chest itself is entered again when the rotation comes back to it.
             //
@@ -3749,6 +3854,7 @@ public class AutoEnchantModule extends Module {
      * done.
      */
     private void takeInput() {
+        if (junkOnlyPickup) { takeJunkOnly(); return; }
         // Never withdraw more pieces than the bag can take: the extra stacks of a batch are dropped on the ground by
         // the server when the inventory fills up, which silently loses equipment.
         int free = freeInventorySlots();
@@ -3795,24 +3901,100 @@ public class AutoEnchantModule extends Module {
             closeContainer(State.ENTRYPOINT);
             return;
         }
+        // Jobless items sitting in the same chest are cleaned out with this trip instead of being left there forever.
+        // The job pieces are always requested first, so a chest full of junk can never starve the batch. What really
+        // arrived is measured after the click; those stacks then leave with the batch's single unload trip. Three slots
+        // stay free: the batch that starts right after this withdrawal needs them for its books, and junk that is not
+        // unloaded until the closing trip must not be the reason the enchant loop cannot fetch one.
+        int junkWanted = Math.min(joblessSlots(topSlots()).size(),
+            free - wanted - FREE_SLOTS_FOR_TRANSACTION);
+        junkWithdraw.clear();
+        junkChestSlots = List.of();
+        if (junkWanted > 0) {
+            int recorded = 0;
+            for (int slot = 0; slot < topSlots() && recorded < junkWanted; slot++) {
+                ItemStack stack = openContainer().getItemStack(slot);
+                if (stack == null || !jobFor(stack).isEmpty()) continue;
+                junkWithdraw.merge(identityKey(stack), stack.getAmount(), Integer::sum);
+                recorded++;
+            }
+        }
         restockItemId = configuredItemId();
         restockBefore = countCarriedById(restockItemId);
         restockWanted = wanted;
+        junkBagBefore = carriedIdentityAmounts();
         List<com.zenith.feature.inventory.actions.InventoryAction> actions = new ArrayList<>(
             InventoryActionMacros.withdraw(openContainerId(),
                 stack -> stack.getId() == configuredItemId(),
                 wanted));
+        if (junkWanted > 0) {
+            actions.addAll(InventoryActionMacros.withdraw(openContainerId(),
+                stack -> jobFor(stack).isEmpty(),
+                junkWanted));
+        }
         if (actions.isEmpty()) {
             restockItemId = -1;
             restockBefore = 0;
             restockWanted = 0;
+            junkWithdraw.clear();
+            junkBagBefore = Map.of();
             actions.add(new ShiftClick(openContainerId(), sourceSlot, ShiftClickItemAction.LEFT_CLICK));
         }
-        setWorkflowStatus("Withdrawing " + actions.size() + " equipment piece(s) for job " + target.displayName());
+        String junkNote = junkWithdraw.isEmpty() ? "" : " and " + junkWithdraw.size() + " jobless stack(s)";
+        setWorkflowStatus("Withdrawing " + actions.size() + " equipment piece(s)" + junkNote + " for job "
+            + target.displayName());
+        submit(actions, State.RESTOCK_INPUT_AWAIT_WITHDRAW);
+    }
+
+    /**
+     * Withdraws only items that belong to no configured job. It is the cleanup trip for a pickup chest that has no
+     * piece for any job but still holds junk: the items enter the bag, a batch is opened for the chest's job (with
+     * zero job pieces) and the ordinary batch unload deposits everything in one visit.
+     */
+    private void takeJunkOnly() {
+        List<Integer> junk = joblessSlots(topSlots());
+        int free = freeInventorySlots();
+        if (free < 1) {
+            if (flushFinishedProduct("no free slot for the pickup cleanup")) return;
+            if (flushExcessInput("no free slot for the pickup cleanup")) return;
+            if (flushSurplusBooks("no free slot for the pickup cleanup")) return;
+            setWorkflowStatus("Bag is full: no free slot to clean the pickup chest");
+            return;
+        }
+        int take = Math.min(junk.size(), free);
+        if (take <= 0) {
+            abandonJunkPickup();
+            closeContainer(State.ENTRYPOINT);
+            return;
+        }
+        junkWithdraw.clear();
+        junkChestSlots = new ArrayList<>();
+        int recorded = 0;
+        for (int slot : junk) {
+            if (recorded >= take) break;
+            ItemStack stack = openContainer().getItemStack(slot);
+            if (stack == null || !jobFor(stack).isEmpty()) continue;
+            junkWithdraw.merge(identityKey(stack), stack.getAmount(), Integer::sum);
+            junkChestSlots.add(slot);
+            recorded++;
+        }
+        junkBagBefore = carriedIdentityAmounts();
+        List<com.zenith.feature.inventory.actions.InventoryAction> actions = new ArrayList<>(
+            InventoryActionMacros.withdraw(openContainerId(),
+                stack -> stack != null && jobFor(stack).isEmpty(),
+                take));
+        if (actions.isEmpty()) {
+            abandonJunkPickup();
+            closeContainer(State.ENTRYPOINT);
+            return;
+        }
+        trace("pickup cleanup: withdrawing {} jobless stack(s) from chest {}", actions.size(), openingPosition);
+        setWorkflowStatus("Cleaning " + actions.size() + " jobless stack(s) out of the pickup chest");
         submit(actions, State.RESTOCK_INPUT_AWAIT_WITHDRAW);
     }
 
     private void verifyInputTransfer() {
+        if (junkOnlyPickup) { verifyJunkTransfer(); return; }
         playerSlot = findPlayerItem(itemSnapshot);
         if (playerSlot < 0) {
             if (waitForActionTimer.tick(interactTimeoutTicks())) {
@@ -3826,8 +4008,109 @@ public class AutoEnchantModule extends Module {
         // Record the extra pieces of the batch before any failure handling: they are in the inventory now and
         // must keep their freshly-fetched treatment even when this first piece turns out cursed or unplannable.
         recordRestockBatch();
+        commitJunkWithdraw(false);
         if (failureReason != null) { state = State.CLOSE_INPUT; return; }
         state = State.CLOSE_INPUT;
+    }
+
+    /**
+     * A junk-only pickup has no job piece to wait for, so the first recorded chest slot becoming empty is the proof
+     * that the shift-click landed. Once it did, the batch is opened and the entry point unloads the junk.
+     */
+    private void verifyJunkTransfer() {
+        boolean arrived = !junkChestSlots.isEmpty();
+        if (arrived) {
+            for (int slot : junkChestSlots) {
+                if (openContainer().getItemStack(slot) != null) { arrived = false; break; }
+            }
+        }
+        if (!arrived) {
+            if (waitForActionTimer.tick(interactTimeoutTicks())) {
+                if (!hasFreeInventorySlot() && flushFinishedProduct("the pickup cleanup did not fit in the bag")) return;
+                abandonJunkPickup();
+                fail("Pickup chest jobless items were not transferred to BOT inventory");
+            }
+            return;
+        }
+        // Every recorded chest slot is empty, so the whole requested amount left the chest and landed in the bag.
+        int junk = commitJunkWithdraw(true);
+        AutoEnchantConfig.Enchant job = junkCleanupJob != null ? junkCleanupJob : target;
+        junkOnlyPickup = false;
+        junkCleanupJob = null;
+        junkChestSlots = List.of();
+        openBatch(job);
+        trace("pickup cleanup: {} jobless item(s) withdrawn; they leave with the batch unload", junk);
+        // Close the chest and let the entry point drive the batch unload, which now sees the junk slots.
+        closeContainer(State.ENTRYPOINT);
+    }
+
+    /** Drops the junk-withdrawal bookkeeping without touching anything already recorded for deposit. */
+    private void abandonJunkPickup() {
+        junkOnlyPickup = false;
+        junkCleanupJob = null;
+        junkWithdraw.clear();
+        junkBagBefore = Map.of();
+        junkChestSlots = List.of();
+    }
+
+    /**
+     * Records the share of a junk withdrawal that really reached the bag. Measured as an amount difference per
+     * identity, so a stack that merged into an identical one is still counted and an identical item the BOT already
+     * carried is not mistaken for the withdrawn one.
+     *
+     * @param allArrived true when the empty chest slots already prove the whole withdrawal moved (junk-only trip)
+     * @return how many items were recorded for the deposit trip
+     */
+    private int commitJunkWithdraw(boolean allArrived) {
+        if (junkWithdraw.isEmpty()) { junkBagBefore = Map.of(); return 0; }
+        Map<String, Integer> after = allArrived ? null : carriedIdentityAmounts();
+        AutoEnchantConfig.Enchant job = junkCleanupJob != null ? junkCleanupJob
+            : batchJob != null ? batchJob : target;
+        if (job != null) pickupJunkJob = job;
+        int total = 0;
+        for (Map.Entry<String, Integer> entry : junkWithdraw.entrySet()) {
+            int arrived;
+            if (allArrived) {
+                arrived = entry.getValue();
+            } else {
+                int before = junkBagBefore.getOrDefault(entry.getKey(), 0);
+                int gained = Math.max(0, after.getOrDefault(entry.getKey(), 0) - before);
+                arrived = Math.min(entry.getValue(), gained);
+            }
+            if (arrived <= 0) continue;
+            pickupJunk.merge(entry.getKey(), arrived, Integer::sum);
+            total += arrived;
+        }
+        junkWithdraw.clear();
+        junkBagBefore = Map.of();
+        return total;
+    }
+
+    /** Total carried items per identity, amount-aware so a shift-click that merges into an existing stack is seen. */
+    private Map<String, Integer> carriedIdentityAmounts() {
+        Map<String, Integer> amounts = new HashMap<>();
+        for (int slot = 9; slot <= 44; slot++) {
+            ItemStack stack = playerItem(slot);
+            if (stack != null) amounts.merge(identityKey(stack), stack.getAmount(), Integer::sum);
+        }
+        return amounts;
+    }
+
+    /** Carried slots that are the junk withdrawn from a pickup chest and still have to leave with the batch. */
+    private List<Integer> junkDepositSlots() {
+        List<Integer> slots = new ArrayList<>();
+        if (pickupJunk.isEmpty()) return slots;
+        Map<String, Integer> left = new LinkedHashMap<>(pickupJunk);
+        for (int slot = 9; slot <= 44; slot++) {
+            ItemStack stack = playerItem(slot);
+            if (stack == null) continue;
+            String key = identityKey(stack);
+            Integer remaining = left.get(key);
+            if (remaining == null || remaining <= 0) continue;
+            slots.add(slot);
+            left.put(key, remaining - stack.getAmount());
+        }
+        return slots;
     }
 
     /** Sizes the restock batch from the inventory difference the withdrawal actually produced. */
@@ -5085,6 +5368,28 @@ public class AutoEnchantModule extends Module {
         int left = findProduct(activeOperation.left());
         int right = findProduct(activeOperation.right(), left);
         if (left < 0 || right < 0) {
+            // A book already in the bag that matches this merge's own result means the step is done. It is normally
+            // an intermediate left over from the previous piece of the batch - the very one the book phase already
+            // refuses to fetch again ("already merged into a carried result") - so the two separate books this
+            // merge wants will never arrive. Trusting the leftover is the same as having merged it: one batch sat in
+            // this loop for half an hour with nine finished pieces in the bag and no book missing.
+            int merged = findProduct(activeOperation.result());
+            if (merged >= 0 && merged != left && merged != right) {
+                ItemStack mergedStack = playerItem(merged);
+                if (mergedStack != null && mergedStack.getId() == ItemRegistry.ENCHANTED_BOOK.id()
+                    && countOperationsWithResult(mergedStack) == 1) {
+                    trace("merge[{}] already done: slot {} holds {}", operationIndex, merged,
+                        describeItem(mergedStack));
+                    operationIndex++;
+                    if (operationIndex >= operations.size()) {
+                        // The piece is finished as well; the normal end-of-piece path runs from the close.
+                        state = State.CLOSE_ANVIL;
+                    } else if (!continueInAnvilWindow()) {
+                        closeContainer(State.NEXT_BOOK);
+                    }
+                    return;
+                }
+            }
             trace("merge[{}] input not found: left slot={} want {} | right slot={} want {} | expected {}",
                 operationIndex, left, describeNode(activeOperation.left()), right,
                 describeNode(activeOperation.right()),
@@ -5738,6 +6043,7 @@ public class AutoEnchantModule extends Module {
      */
     private List<Integer> depositTargets() {
         List<Integer> slots = new ArrayList<>();
+        junkDepositCount = 0;
         // Leftover books are slot-scoped: only the copies beyond what the batch still misses leave, never the ones
         // the next merge needs.
         if (returningExcessBook) return surplusBookSlots();
@@ -5745,13 +6051,25 @@ public class AutoEnchantModule extends Module {
         // free slot sends the one least-worked piece.
         if (returningExcessInput) return returnSlots;
         // A stockout evacuation empties the whole abandoned batch in one window, whether the pieces are finished or not.
-        if (!evacuationSlots.isEmpty()) return evacuationSlots;
+        // Junk withdrawn from the pickup chest goes out with it: the batch it was collected for is leaving.
+        if (!evacuationSlots.isEmpty()) {
+            slots.addAll(evacuationSlots);
+            List<Integer> junk = junkDepositSlots();
+            for (int slot : junk) if (!slots.contains(slot)) slots.add(slot);
+            junkDepositCount = junk.size();
+            return slots;
+        }
         if (!flushing && !batchUnload && !returningExcessInput) {
             playerSlot = findCurrentEquipment();
             if (playerSlot >= 0) slots.add(playerSlot);
             return slots;
         }
         for (int slot = 9; slot <= 44; slot++) if (isDepositTarget(playerItem(slot))) slots.add(slot);
+        // Jobless pickup junk is not a job product, so isDepositTarget() cannot select it: add the recorded stacks
+        // that are still carried to every batch/flush trip.
+        List<Integer> junk = junkDepositSlots();
+        for (int slot : junk) if (!slots.contains(slot)) slots.add(slot);
+        junkDepositCount = junk.size();
         return slots;
     }
 
@@ -5795,13 +6113,27 @@ public class AutoEnchantModule extends Module {
             // work that did not happen.
             if (!flushing && !returningExcessInput && !returningExcessBook && evacuationSlots.isEmpty()
                 && batchJob != null) {
-                int uncounted = depositSlots.size() - stats.batchPieces;
+                // Jobless pickup junk is not a finished product: without subtracting it the unload trip would report
+                // it as throughput the platform never produced.
+                int uncounted = depositSlots.size() - junkDepositCount - stats.batchPieces;
                 if (uncounted > 0) recordPiecesDone(uncounted);
             }
             if (!evacuationSlots.isEmpty()) {
-                trace("stockout evacuation: {} piece(s) of the batch left the bag in one trip", depositSlots.size());
+                trace("stockout evacuation: {} piece(s) of the batch left the bag in one trip",
+                    depositSlots.size() - junkDepositCount);
                 evacuationSlots = List.of();
             }
+            // The junk was part of this unload trip; nothing of it is left to deposit later. A trip that did not
+            // carry junk (a book return, for example) must not forget it: it is still in the bag and waits for the
+            // batch unload, so only forget the record once no matching stack is carried any more.
+            if (junkDepositCount > 0) {
+                trace("pickup cleanup: {} jobless stack(s) left the bag with the unload trip", junkDepositCount);
+            }
+            if (junkDepositSlots().isEmpty()) {
+                pickupJunk.clear();
+                pickupJunkJob = null;
+            }
+            junkDepositCount = 0;
             state = State.CLOSE_OUTPUT;
             return;
         }
@@ -5837,16 +6169,23 @@ public class AutoEnchantModule extends Module {
             return left;
         }
         // An evacuation trip is slot-scoped like a return trip, but by item type: the pieces are the job's, finished
-        // or not, and a slot that still holds one of them is a click that did not land.
+        // or not, and a slot that still holds one of them is a click that did not land. Junk collected with the batch
+        // is verified by identity instead, since it has no job item type.
+        List<Integer> junkNow = junkDepositSlots();
         if (!evacuationSlots.isEmpty()) {
             int itemId = itemSnapshot == null ? -1 : itemSnapshot.getId();
-            for (int slot : evacuationSlots) {
+            for (int slot : depositSlots) {
                 ItemStack stack = playerItem(slot);
-                if (stack != null && stack.getId() == itemId) left.add(slot);
+                if (stack == null) continue;
+                if (junkNow.contains(slot) || stack.getId() == itemId) left.add(slot);
             }
             return left;
         }
-        for (int slot : depositSlots) if (isDepositTarget(playerItem(slot))) left.add(slot);
+        for (int slot : depositSlots) {
+            ItemStack stack = playerItem(slot);
+            if (stack == null) continue;
+            if (junkNow.contains(slot) || isDepositTarget(stack)) left.add(slot);
+        }
         return left;
     }
 
@@ -7606,23 +7945,29 @@ public class AutoEnchantModule extends Module {
     private boolean beginBatchUnload() {
         if (batchJob == null || openContainerId() != 0) return false;
         Map<String, Integer> wanted = targetEnchantsOf(batchJob);
-        if (wanted.isEmpty()) return false;
         List<Integer> finished = new ArrayList<>();
-        for (int slot = 9; slot <= 44; slot++) {
-            ItemStack stack = playerItem(slot);
-            if (stack == null || runnableJobFor(stack).orElse(null) != batchJob) continue;
-            // Only deliverable pieces (target set + template name) leave the bag: one that still needs its rename
-            // stays behind and is handled by the rename pass instead of being unloaded unnamed. A rename the anvil
-            // refused past the level limit is the one exception - it goes out unnamed rather than blocking the batch.
-            if (!isDeliverable(batchJob, stack) && !isCursedPiece(stack)
-                && !(renameGivenUp && itemSnapshot != null && sameStackIdentity(itemSnapshot, stack))) continue;
-            finished.add(slot);
+        if (!wanted.isEmpty()) {
+            for (int slot = 9; slot <= 44; slot++) {
+                ItemStack stack = playerItem(slot);
+                if (stack == null || runnableJobFor(stack).orElse(null) != batchJob) continue;
+                // Only deliverable pieces (target set + template name) leave the bag: one that still needs its rename
+                // stays behind and is handled by the rename pass instead of being unloaded unnamed. A rename the anvil
+                // refused past the level limit is the one exception - it goes out unnamed rather than blocking the batch.
+                if (!isDeliverable(batchJob, stack) && !isCursedPiece(stack)
+                    && !(renameGivenUp && itemSnapshot != null && sameStackIdentity(itemSnapshot, stack))) continue;
+                finished.add(slot);
+            }
         }
-        if (finished.isEmpty()) return false;
+        // Junk collected from the pickup chest is not a job product, but it belongs to this batch's unload trip. A
+        // junk-only batch (a cleaned pickup chest with no job piece at all) is unloaded through the same path.
+        List<Integer> junk = junkDepositSlots();
+        if (finished.isEmpty() && junk.isEmpty()) return false;
         target = batchJob;
         targetEnchants = wanted;
-        playerSlot = finished.getFirst();
-        itemSnapshot = playerItem(playerSlot).clone();
+        playerSlot = finished.isEmpty() ? junk.getFirst() : finished.getFirst();
+        ItemStack firstStack = playerItem(playerSlot);
+        if (firstStack == null) return false;
+        itemSnapshot = firstStack.clone();
         sourceSlot = -1;
         origin = Origin.INVENTORY;
         operations = List.of();
@@ -7640,9 +7985,51 @@ public class AutoEnchantModule extends Module {
         depositSlots = List.of();
         depositRetries = 0;
         beginTransaction();
-        trace("batch unload: depositing {} finished piece(s) of {} together", finished.size(), batchJob.displayName());
+        pickupCleanupUnload = finished.isEmpty();
+        trace("batch unload: depositing {} finished piece(s){} of {} together", finished.size(),
+            junk.isEmpty() ? "" : " and " + junk.size() + " jobless stack(s)", batchJob.displayName());
         state = State.POST_ENCHANT;
         return true;
+    }
+
+    /**
+     * Deposits junk picked up from a pickup chest when no batch is open any more. It is the fallback for a batch that
+     * was evacuated before its unload trip: the junk has no job to resume, but it must not stay in the bag forever.
+     */
+    private void beginPendingJunkUnload(AutoEnchantConfig.Enchant job) {
+        if (job == null || openContainerId() != 0) return;
+        List<Integer> junk = junkDepositSlots();
+        if (junk.isEmpty()) {
+            pickupJunk.clear();
+            pickupJunkJob = null;
+            return;
+        }
+        target = job;
+        targetEnchants = targetEnchantsOf(job);
+        playerSlot = junk.getFirst();
+        ItemStack firstStack = playerItem(playerSlot);
+        if (firstStack == null) { pickupJunk.clear(); pickupJunkJob = null; return; }
+        itemSnapshot = firstStack.clone();
+        sourceSlot = -1;
+        origin = Origin.INVENTORY;
+        operations = List.of();
+        books = List.of();
+        operationIndex = 0;
+        bookIndex = 0;
+        failureReason = null;
+        grindRequired = false;
+        renamePass = false;
+        backToBooks = false;
+        outputStored = false;
+        flushing = false;
+        returningExcessInput = false;
+        batchUnload = true;
+        pickupCleanupUnload = true;
+        depositSlots = List.of();
+        depositRetries = 0;
+        beginTransaction();
+        trace("pickup cleanup: depositing {} jobless stack(s) left without a batch", junk.size());
+        state = State.POST_ENCHANT;
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -8274,15 +8661,19 @@ public class AutoEnchantModule extends Module {
         if (flushing) trace("flush finished: bag space freed, back to the enchant queue");
         if (returningExcessInput) trace("excess raw input returned: bag space freed, back to the enchant queue");
         if (returningExcessBook) trace("leftover books returned: bag space freed, back to the enchant queue");
+        boolean cleanupOnly = pickupCleanupUnload;
+        if (cleanupOnly) trace("pickup cleanup finished: jobless items left the bag, back to the enchant queue");
         trace("transaction timings: reset {}s, anvil {}s, carried inputs {} -> {}, finished outputs {}",
             secondsSince(unchantStartTime), secondsSince(enchantStartTime),
             preEnchantInputCount, target == null ? 0 : countCarriedById(configuredItemId()), preEnchantOutputCount);
-        if ((outputStored || failureReason != null) && !maintenance) logTransaction(succeeded);
+        // A cleanup trip moved junk, it did not produce a finished piece: logging it as an enchant would be a lie.
+        if ((outputStored || failureReason != null) && !maintenance && !cleanupOnly) logTransaction(succeeded);
         // Rotate once when a whole batch has been unloaded (the last piece came from the bag, so the old
         // itemFromRestockBatch rule would wrongly skip it), otherwise keep the previous single-piece behaviour.
         boolean wasBatchUnload = batchUnload;
-        // The recorded batch keeps its job until the closing unload; only that last trip rotates the cursor.
-        boolean rotateJob = succeeded && (wasBatchUnload || (batchJob == null && !itemFromRestockBatch));
+        // The recorded batch keeps its job until the closing unload; only that last trip rotates the cursor. A cleanup
+        // trip does no work for its job, so it must not consume that job's turn either.
+        boolean rotateJob = succeeded && !cleanupOnly && (wasBatchUnload || (batchJob == null && !itemFromRestockBatch));
         retryReason = null;
         clearTransaction();
         if (outputStored && wasBatchUnload) closeBatch();
@@ -8597,6 +8988,7 @@ public class AutoEnchantModule extends Module {
         returnSlots = List.of();
         evacuationSlots = List.of();
         batchUnload = false;
+        pickupCleanupUnload = false;
         depositSlots = List.of();
         depositRetries = 0;
         closeResent = false;
@@ -8609,6 +9001,13 @@ public class AutoEnchantModule extends Module {
         restockItemId = -1;
         restockBefore = 0;
         restockWanted = 0;
+        // Only the in-flight junk withdrawal is scratch state; pickupJunk itself must survive across transactions
+        // because the withdrawn items wait in the bag for the batch unload.
+        junkOnlyPickup = false;
+        junkWithdraw.clear();
+        junkBagBefore = Map.of();
+        junkChestSlots = List.of();
+        junkCleanupJob = null;
         windowSettlePending = false; windowSettledUntil = 0;
     }
 
@@ -8835,6 +9234,16 @@ public class AutoEnchantModule extends Module {
         var op = operations.get(operationIndex);
         int left = findProduct(op.left());
         return left >= 0 && findProduct(op.right(), left) >= 0;
+    }
+
+    /**
+     * How many planned merges produce exactly this stack. A leftover intermediate is only reused when a single merge
+     * of the plan leads to it; if two steps produce the same result, one bag stack cannot stand in for both.
+     */
+    private int countOperationsWithResult(ItemStack stack) {
+        int count = 0;
+        for (var op : operations) if (matchesProduct(stack, op.result())) count++;
+        return count;
     }
     private boolean matchesBook(ItemStack stack, EnchantPresetCatalog.Enchant required) {
         if (stack == null || stack.getId() != ItemRegistry.ENCHANTED_BOOK.id()) return false;
