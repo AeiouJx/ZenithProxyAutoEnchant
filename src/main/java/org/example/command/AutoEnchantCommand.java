@@ -138,6 +138,7 @@ public class AutoEnchantCommand extends Command {
                         }
                         var enchant = PLUGIN_CONFIG.enchants.get(id);
                         enchant.enabled = getToggle(c, "enchantToggle");
+                        if (enchant.enabled) enchant.disabledForMissingBooks = false;
                         c.getSource().getEmbed()
                             .title("Trade " + toggleStrCaps(enchant.enabled))
                             .description(printEnchant(id, enchant));
@@ -761,7 +762,9 @@ public class AutoEnchantCommand extends Command {
         if (!enchant.itemEnchantments.isEmpty()) {
             sb.append(' ').append('[').append(printEnchantEnchantments(enchant)).append(']');
         }
-        if (!enchant.enabled) {
+        if (enchant.disabledForMissingBooks) {
+            sb.append(" (disabled: a required book has no chest)");
+        } else if (!enchant.enabled) {
             sb.append(" (disabled)");
         }
         return sb.toString();

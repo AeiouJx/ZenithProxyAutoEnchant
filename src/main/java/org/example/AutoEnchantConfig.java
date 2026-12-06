@@ -175,6 +175,13 @@ public class AutoEnchantConfig {
          */
         public String renameName = "";
 
+        /**
+         * Set when the module unloaded this job's equipment because a required book could not be found in any known
+         * book chest after a full re-search. The template frame is still the switch, so this flag keeps a later scan
+         * from turning the job back on; enabling the job by command clears it.
+         */
+        public boolean disabledForMissingBooks = false;
+
         public PostEnchantStoreMode postEnchantStoreMode = PostEnchantStoreMode.NONE;
         public enum PostEnchantStoreMode {
             /** Keep a failed piece in the BOT inventory and retry it instead of storing it. */

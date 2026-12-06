@@ -777,6 +777,7 @@ public class AutoEnchantModule extends Module {
                 if (frame.declaresTarget()) importFrameSpec(job, frame);
                 // The frame is the declaration: no lamp, so the job starts enabled and the command owns the switch.
                 job.enabled = true;
+                job.disabledForMissingBooks = false;
                 added++;
                 changed = true;
                 continue;
@@ -826,8 +827,11 @@ public class AutoEnchantModule extends Module {
             for (AutoEnchantConfig.Enchant job : config.enchants.values()) {
                 if (job == null) continue;
                 boolean present = claimed.contains(job);
-                if (job.enabled != present) {
-                    job.enabled = present;
+                // A job the module switched off for missing books stays off while its template is still hanging: the
+                // template alone is not proof that the books can be fetched. Enabling it by command clears the flag.
+                boolean wanted = present && !job.disabledForMissingBooks;
+                if (job.enabled != wanted) {
+                    job.enabled = wanted;
                     changed = true;
                 }
             }
@@ -980,7 +984,14 @@ public class AutoEnchantModule extends Module {
         return order + (job.enabled ? "[on] " : "[off] ") + job.displayName() + " | " + frame + " | "
             + planLabel(job) + " " + enchantmentSummary(job)
             + " | in " + containerText(job, "input") + " -> out " + containerText(job, "output")
-            + (job.getRenameName().isEmpty() ? " | rename (clear)" : " | rename \"" + job.getRenameName() + "\"");
+            + (job.getRenameName().isEmpty() ? " | rename (clear)" : " | rename \"" + job.getRenameName() + "\"")
+            + missingBookNote(job);
+    }
+
+    /** Scan-line suffix naming required books that no known book chest supplies (the job searches and may disable). */
+    private String missingBookNote(AutoEnchantConfig.Enchant job) {
+        List<String> missing = missingBookChests(job);
+        return missing.isEmpty() ? "" : " | no bound book chest for " + String.join(", ", missing);
     }
 
     /** Whether the target set follows a wiki preset tree or the custom minimum-penalty planner. */
@@ -1636,12 +1647,22 @@ public class AutoEnchantModule extends Module {
         orderedJobs = null;
         List<String> problems = new ArrayList<>();
         List<AutoEnchantConfig.Enchant> runnable = new ArrayList<>();
+        boolean recovered = false;
         for (AutoEnchantConfig.Enchant job : jobs()) {
+            // A job switched off because its books were nowhere has done its re-search. If a binding appeared in the
+            // meantime (a frame was hung, or another chest visit learned the book) the job may run again.
+            if (job != null && job.disabledForMissingBooks && missingBookChests(job).isEmpty()) {
+                job.disabledForMissingBooks = false;
+                if (job.framePos != null && !BlockPos.ZERO.equals(job.framePos)) job.enabled = true;
+                recovered = true;
+                info("Auto-enchant: a book chest is bound for every book of {}; re-enabling the job", job.displayName());
+            }
             String issue = jobIssue(job);
             if (issue == null) runnable.add(job);
             // The key, not just the item: two plans of one item type would otherwise report the same line twice.
             else if (job != null && job.enabled) problems.add(jobKey(job) + " (" + job.displayName() + "): " + issue);
         }
+        if (recovered) com.zenith.Globals.saveConfigAsync();
         runnableJobs = List.copyOf(runnable);
         Set<AutoEnchantConfig.Enchant> runnableLookup =
             java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
@@ -1669,11 +1690,9 @@ public class AutoEnchantModule extends Module {
         }
         if (job.inputItemChest == null || BlockPos.ZERO.equals(job.inputItemChest)) return "no input item chest";
         if (job.outputChest == null || BlockPos.ZERO.equals(job.outputChest)) return "no output chest";
-        // A book whose enchantment has no frame/chest cannot be fetched, so the first merge has nowhere to go. Letting
-        // the job into the pickup rotation anyway means withdrawing a whole batch, opening a chest that is not there
-        // (or holds another book) five times, and then evacuating untouched equipment into the deposit chest.
-        List<String> missingBooks = missingBookChests(job);
-        if (!missingBooks.isEmpty()) return "no book chest for " + String.join(", ", missingBooks);
+        // A required book without a bound chest is not a reason to keep the job out of the rotation: the batch
+        // campaign searches every known book chest (a book may sit in a chest under another frame), and when the
+        // search still finds nothing the batch is unloaded and the job is disabled. See disableForMissingBooks().
         return null;
     }
 
@@ -2384,6 +2403,8 @@ public class AutoEnchantModule extends Module {
     private State afterCloseState;
     /** Ticks the current restock/idle wait runs for; always started together with {@link #waitForRestockTimer}. */
     private long restockWaitTicks = 20L;
+    /** State a parked wait resumes, so a deposit retry can return to the unload branch instead of the entry point. */
+    private State awaitResumeState = State.ENTRYPOINT;
     /** True while a container-open path is walking; the future itself lives in its trip's own field. */
     private boolean openPathPending;
     /**
@@ -2544,6 +2565,13 @@ public class AutoEnchantModule extends Module {
      */
     private boolean returningExcessInput;
     /**
+     * True after the input chest refused the return trip although the window was open: the same pieces are carried to
+     * the job's output chest instead. A full input chest (the farm chest is also the pickup chest, so it fills up as
+     * the platform runs) made the return retry the same rejected click forever and held every other job behind the
+     * batch latch.
+     */
+    private boolean returningExcessInputToOutput;
+    /**
      * True while enchantment books the batch no longer needs are being carried back to their book chest. Books are
      * the one thing a batch can accumulate without bound: a step withdraws one copy per piece, a piece that fails or
      * is unloaded early leaves its copies behind, and a bag full of leftover books then has no slot for the next
@@ -2569,6 +2597,8 @@ public class AutoEnchantModule extends Module {
      */
     private int flushTrips;
     private static final int MAX_FLUSH_TRIPS = 4;
+    /** Backoff before a rejected bag-space flush is tried again, so a full chest cannot spin the workflow. */
+    private static final long FLUSH_RETRY_MS = 15_000L;
     /** Player slots the deposit click was built for; verification waits until every one of them is empty. */
     private List<Integer> depositSlots = List.of();
     /** Re-clicks of a deposit the chest only partly accepted, inside the same window (the trader allows two). */
@@ -2916,7 +2946,7 @@ public class AutoEnchantModule extends Module {
                 case EVAL_RESTOCK -> evalRestock();
                 case READY_NEXT_ENCHANT -> completeTransaction();
                 case BATCH_NEXT_PIECE -> batchNextPiece();
-                case AWAIT_RESTOCK -> tickRestockWait(State.ENTRYPOINT);
+                case AWAIT_RESTOCK -> tickRestockWait(awaitResumeState);
                 case RESTOCK_INPUT_GO_TO_CHEST, RESTOCK_ENCHANTED_BOOK_GO_TO_CHEST, GRINDSTONE_GO_TO_CHEST, ENCHANT_INTERACT_WITH_ANVIL, STORE_GO_TO_CHEST, RESTOCK_ANVIL_GO_TO_CHEST, POST_ENCHANT_INPUT_GO_TO, POST_ENCHANT_OVERFLOW_GO_TO -> beginOpen();
                 case RESTOCK_INPUT_WITHDRAW -> handleInputWindow();
                 case RESTOCK_INPUT_TAKE -> takeInput();
@@ -3064,6 +3094,9 @@ public class AutoEnchantModule extends Module {
             // Leftover enchantment books are the usual reason a bag stays full after a batch: their swords were
             // unloaded, the copies were not. They go back to their book chest before the branch gives up.
             if (flushSurplusBooks("no free slot left in the bag")) return;
+            // Junk that belongs to no job has no other owner: it leaves through the unload chest so the next cycle has
+            // room, instead of keeping the whole workflow parked on "bag is full" forever.
+            if (flushBagJunk("no free slot left in the bag")) return;
             // Nothing unloadable is left in the bag. Opening the pickup chest would only bounce the withdraw click off
             // a full inventory, so the bag is reported and the branch runs again on the next tick.
             retryBranch("Bag is full: no free slot for the next enchantItem");
@@ -3862,6 +3895,7 @@ public class AutoEnchantModule extends Module {
             if (flushFinishedProduct("no free slot for the withdrawal")) return;
             if (flushExcessInput("no free slot for the withdrawal")) return;
             if (flushSurplusBooks("no free slot for the withdrawal")) return;
+            if (flushBagJunk("no free slot for the withdrawal")) return;
             // No retry and no back-off: the window stays open and the same withdraw is tried again on the next tick,
             // once a finished product could be unloaded or the operator freed a slot.
             setWorkflowStatus("Bag is full: no free slot to take the withdrawal");
@@ -3958,6 +3992,7 @@ public class AutoEnchantModule extends Module {
             if (flushFinishedProduct("no free slot for the pickup cleanup")) return;
             if (flushExcessInput("no free slot for the pickup cleanup")) return;
             if (flushSurplusBooks("no free slot for the pickup cleanup")) return;
+            if (flushBagJunk("no free slot for the pickup cleanup")) return;
             setWorkflowStatus("Bag is full: no free slot to clean the pickup chest");
             return;
         }
@@ -4629,6 +4664,7 @@ public class AutoEnchantModule extends Module {
             // the merge that follows moves both inputs into the anvil and puts only the result back.
             if (flushFinishedProduct("no room for " + book.id() + " " + book.level())) return;
             if (flushExcessInput("no room for " + book.id() + " " + book.level())) return;
+            if (flushBagJunk("no room for " + book.id() + " " + book.level())) return;
             keepAndRetry("BOT inventory is full; no room for " + book.id() + " " + book.level());
             return;
         }
@@ -4745,8 +4781,10 @@ public class AutoEnchantModule extends Module {
      *
      * <p>Nothing is failed: the piece in hand keeps every merge it already paid for, the rest of the batch is exactly
      * as it came out of the pickup chest, and all of them leave through the deposit chest in one trip instead of one
-     * walk per piece. The job itself stays enabled and simply has nothing to do until the book is stocked; it is set
-     * aside for a while so the platform does not pull the same pieces again on the next cycle.
+     * walk per piece. A job that still has a book chest to wait for stays enabled and simply has nothing to do until
+     * the book is stocked; it is set aside for a while so the platform does not pull the same pieces again on the next
+     * cycle. A template job with a required book bound to no chest at all is unloaded and switched off instead, because
+     * no restock can appear without the operator stocking it (see {@link #disableForMissingBooks}).
      */
     private void evacuateForStockout(EnchantPresetCatalog.Enchant book, int looks, boolean alreadyMarked) {
         AutoEnchantConfig.Enchant job = batchJob != null ? batchJob : target;
@@ -4765,14 +4803,51 @@ public class AutoEnchantModule extends Module {
         String waited = alreadyMarked ? "is still out of stock"
             : "was empty " + looks + " times in a row";
         String jobName = job == null ? "the job" : job.displayName();
+        // The equipment has a template but a book it needs is bound to no chest at all: the full sweep of every known
+        // book chest has just failed for it. Waiting for a restock would only pull the same pieces out of the pickup
+        // chest again, so the batch leaves for the deposit chest and the job is switched off until somebody stocks it.
+        boolean templateJob = job != null && job.framePos != null && !BlockPos.ZERO.equals(job.framePos);
+        List<String> unbound = job == null ? List.of() : missingBookChests(job);
+        boolean disable = templateJob && !unbound.isEmpty();
         trace("book {} {} {}; unloading {} piece(s) of {} to the deposit chest so the platform can take another job",
             book.id(), book.level(), waited, pieces, jobName);
         warn("Auto-enchant: book {} {} {} - the {} piece(s) of {} go to the deposit chest and the platform moves on to "
-            + "the next job (that job is set aside for {})", book.id(), book.level(), waited, pieces, jobName,
-            waitText(blocked));
+            + "the next job ({})", book.id(), book.level(), waited, pieces, jobName,
+            disable ? "no book chest supplies " + String.join(", ", unbound)
+                    + "; the job is disabled until a book chest is stocked and the job is enabled again"
+                : "that job is set aside for " + waitText(blocked));
         failureReason = "book " + book.id() + " " + book.level() + " out of stock";
         setWorkflowStatus("Book " + book.id() + " " + book.level() + " out of stock; unloading the batch");
+        if (disable) disableForMissingBooks(job, book, unbound);
         if (openContainerId() != 0) closeContainer(State.POST_ENCHANT); else state = State.POST_ENCHANT;
+    }
+
+    /**
+     * Turns a template job off after its required books could not be found in any known book chest.
+     *
+     * <p>The frame-presence scan is the ordinary switch, so {@code enabled=false} alone would be undone on the next
+     * scan. {@link AutoEnchantConfig.Enchant#disabledForMissingBooks} records why the switch is off: the scan respects
+     * it, and enabling the job by command (or a book chest becoming bound) clears it again.
+     */
+    private void disableForMissingBooks(AutoEnchantConfig.Enchant job, EnchantPresetCatalog.Enchant book,
+                                        List<String> unbound) {
+        if (job == null) return;
+        job.enabled = false;
+        job.disabledForMissingBooks = true;
+        // The temporary set-aside is history once the job is off: re-enabling it must not inherit a 5-60 minute wait.
+        jobStockoutUntil.remove(jobKey(job));
+        jobStockoutRounds.remove(jobKey(job));
+        if (book != null) {
+            String key = book.id() + "|" + book.level();
+            bookStockoutUntil.remove(key);
+            bookStockoutLooks.remove(key);
+        }
+        com.zenith.Globals.saveConfigAsync();
+        revalidateConfig();
+        warn("Auto-enchant: job {} disabled - no known book chest supplies {}{} after a full re-search. Stock the "
+                + "book and run the job's enable command to bring it back",
+            job.displayName(), book.id() + " " + book.level(),
+            unbound.isEmpty() ? "" : " (missing: " + String.join(", ", unbound) + ")");
     }
 
     /**
@@ -4846,6 +4921,7 @@ public class AutoEnchantModule extends Module {
         if (!hasFreeInventorySlot()) {
             if (flushFinishedProduct("no room for " + next.book().id() + " " + next.book().level())) return true;
             if (flushExcessInput("no room for " + next.book().id() + " " + next.book().level())) return true;
+            if (flushBagJunk("no room for " + next.book().id() + " " + next.book().level())) return true;
             keepAndRetry("BOT inventory is full; no room for " + next.book().id() + " " + next.book().level());
             return true;
         }
@@ -6147,6 +6223,17 @@ public class AutoEnchantModule extends Module {
             submitDeposit(remaining);
             return;
         }
+        if (returningExcessInput && !returningExcessInputToOutput) {
+            // The input chest is the farm/pickup chest and fills up as the platform runs. Retrying the same rejected
+            // return forever held the whole batch latch (and every other job) behind it, so the pieces take the
+            // ordinary unload chest instead; they are raw, the operator can put them back.
+            returningExcessInputToOutput = true;
+            trace("input chest at {} refused the returned piece(s); carrying them to the output chest instead",
+                openingPosition);
+            reenter(State.POST_ENCHANT, "Input chest is full; returning the piece(s) to the output chest instead");
+            return;
+        }
+        if (returningExcessInput) { parkFlush("the output container is full"); return; }
         if (flushing) { flushBlocked("the output container is full"); return; }
         // A full unload container is a supply problem, not a failed enchant: never drop the piece, never burn a
         // transient retry on it. The window is closed and the unload branch is entered again on the next tick.
@@ -6195,7 +6282,19 @@ public class AutoEnchantModule extends Module {
      * dropped.
      */
     private void flushBlocked(String reason) {
-        reenter(State.POST_ENCHANT, "Could not unload the finished product: " + reason);
+        parkFlush("could not unload the trip: " + reason);
+    }
+
+    /**
+     * Closes the unload window and retries the same transaction after a backoff instead of re-clicking a chest that
+     * keeps refusing. The carried pieces are never dropped and the flush/return flags stay set, so the retry resumes
+     * the same trip.
+     */
+    private void parkFlush(String reason) {
+        warn("Auto-enchant: {}; the piece(s) stay in the bag and the trip is retried in {}s",
+            reason, FLUSH_RETRY_MS / 1000L);
+        awaitRestockUntil(System.currentTimeMillis() + FLUSH_RETRY_MS, State.POST_ENCHANT);
+        closeContainer(State.AWAIT_RESTOCK);
     }
 
     private void dropCurrentItem() {
@@ -6258,8 +6357,9 @@ public class AutoEnchantModule extends Module {
             role = "output";
             goTo = State.STORE_GO_TO_CHEST;
             output = containerPosition(target, role);
-        } else if (returningExcessInput) {
-            // Surplus raw pieces go back where they came from, not to the finished-product chest.
+        } else if (returningExcessInput && !returningExcessInputToOutput) {
+            // Surplus raw pieces go back where they came from, not to the finished-product chest. Once that chest has
+            // refused them, the fallback flag is set and this override is skipped: the trip uses the output chest.
             role = "input";
             goTo = State.POST_ENCHANT_INPUT_GO_TO;
             output = containerPosition(target, role);
@@ -6678,7 +6778,14 @@ public class AutoEnchantModule extends Module {
         long ms = Math.max(50L, untilMs - System.currentTimeMillis());
         restockDeadlineMs = untilMs;
         restockWaitTicks = Math.max(1L, (ms + 49L) / 50L);
+        awaitResumeState = State.ENTRYPOINT;
         waitForRestockTimer.reset();
+    }
+
+    /** Parks the workflow for a backoff and resumes it in {@code resume} instead of the entry point. */
+    private void awaitRestockUntil(long untilMs, State resume) {
+        awaitRestockUntil(untilMs);
+        awaitResumeState = resume;
     }
 
     /**
@@ -6694,6 +6801,7 @@ public class AutoEnchantModule extends Module {
             stopIdleKill();
             restockDeadlineMs = 0;
             state = resume;
+            awaitResumeState = State.ENTRYPOINT;
             return;
         }
         maintainIdleKill();
@@ -6970,7 +7078,8 @@ public class AutoEnchantModule extends Module {
             if (!supplyStackFits(openContainer().getItemStack(pick))) {
                 if (flushFinishedProduct("no free slot to take the anvil supply")
                     || flushSurplusBooks("no free slot to take the anvil supply")
-                    || flushExcessInput("no free slot to take the anvil supply")) {
+                    || flushExcessInput("no free slot to take the anvil supply")
+                    || flushBagJunk("no free slot to take the anvil supply")) {
                     supplyWithdrawFailures = 0;
                     closeContainer(State.POST_ENCHANT);
                     return;
@@ -7536,6 +7645,7 @@ public class AutoEnchantModule extends Module {
         backToBooks = false;
         outputStored = false;
         returningExcessInput = true;
+        returningExcessInputToOutput = false;
         batchUnload = false;
         depositSlots = List.of();
         depositRetries = 0;
@@ -7547,6 +7657,99 @@ public class AutoEnchantModule extends Module {
             + describeItem(stack) + " to the input chest to free a slot");
         state = State.POST_ENCHANT;
         return true;
+    }
+
+    /**
+     * Frees bag space by unloading carried stacks that belong to no configured job.
+     *
+     * <p>The pickup chest is cleaned while it is open, but a stack can reach the bag another way: it was withdrawn
+     * before that rule existed, picked up from the ground, or belonged to a job that was deleted or disabled. Nothing
+     * would ever deposit it, so it occupies a slot forever. When the bag is short of the next book these stacks are
+     * the cheapest thing to move: they are not work and they are not merge material. They are recorded exactly like
+     * junk withdrawn from a pickup chest, so the ordinary deposit path verifies them by identity and clears the
+     * record once the chest took them.
+     *
+     * @return true when a cleanup trip was started and the caller must stop its own step
+     */
+    private boolean flushBagJunk(String reason) {
+        if (flushing || returningExcessInput || returningExcessBook) return false;
+        // Do not touch `target` unless a trip really starts: the caller may continue its own step and must not inherit
+        // a job it did not pick.
+        AutoEnchantConfig.Enchant job = target != null ? target : batchJob;
+        if (job == null && !runnableJobs().isEmpty()) job = runnableJobs().getFirst();
+        if (job == null) return false;
+        if (containerPosition(job, "output").isEmpty()) return false;
+        List<Integer> slots = carriedJunkSlots();
+        if (slots.isEmpty()) return false;
+        playerSlot = slots.getFirst();
+        ItemStack stack = playerItem(playerSlot);
+        if (stack == null) return false;
+        target = job;
+        sourceSlot = -1;
+        itemSnapshot = stack.clone();
+        targetEnchants = targetEnchantsOf(job);
+        operations = List.of();
+        books = List.of();
+        operationIndex = 0;
+        bookIndex = 0;
+        origin = Origin.INVENTORY;
+        grindRequired = false;
+        failureReason = null;
+        renamePass = false;
+        backToBooks = false;
+        outputStored = false;
+        // A maintenance trip: no completion log, no throughput count, no job rotation.
+        flushing = true;
+        batchUnload = false;
+        pickupCleanupUnload = false;
+        depositSlots = List.of();
+        depositRetries = 0;
+        waitForRestockTimer.reset();
+        beginTransaction();
+        // Same record the pickup clean-up uses. The deposit verification matches by identity, so a stack that merged
+        // into an identical one still counts and a support stack of the same item is not swept in.
+        pickupJunkJob = target;
+        for (int slot : slots) {
+            ItemStack junk = playerItem(slot);
+            if (junk != null) pickupJunk.merge(identityKey(junk), junk.getAmount(), Integer::sum);
+        }
+        trace("bag low on space ({}); unloading {} jobless stack(s) to the output chest to free a slot: {}{}",
+            reason, slots.size(), describeItem(stack), slots.size() > 1 ? " and more" : "");
+        setWorkflowStatus("Bag is full; unloading " + slots.size() + " item(s) that belong to no job first");
+        state = State.POST_ENCHANT;
+        return true;
+    }
+
+    /**
+     * Carried slots that are safe to move out of the bag as housekeeping: no enabled job owns them, and they are not
+     * the books a running batch still merges, the totems AutoTotem may need, the job's own item type, food AutoEat
+     * needs, or the anvil supply and iron the anvil restock crafts from.
+     */
+    private List<Integer> carriedJunkSlots() {
+        List<Integer> slots = new ArrayList<>();
+        int jobItemId = configuredItemId();
+        for (int slot = 9; slot <= 44; slot++) {
+            ItemStack stack = playerItem(slot);
+            if (stack == null) continue;
+            if (!jobFor(stack).isEmpty()) continue;
+            if (isSupportItem(stack, jobItemId)) continue;
+            slots.add(slot);
+        }
+        return slots;
+    }
+
+    /** Items the enchant workflow or another client module needs, even though no job owns them. */
+    private boolean isSupportItem(ItemStack stack, int jobItemId) {
+        if (stack.getId() == jobItemId) return true;
+        if (stack.getId() == ItemRegistry.ENCHANTED_BOOK.id()) return true;
+        if (stack.getId() == ItemRegistry.TOTEM_OF_UNDYING.id()) return true;
+        if (stack.getId() == ItemRegistry.ENDER_PEARL.id()) return true;
+        if (isAnvilItem(stack)
+            || stack.getId() == ItemRegistry.IRON_BLOCK.id()
+            || stack.getId() == ItemRegistry.IRON_INGOT.id()
+            || stack.getId() == ItemRegistry.IRON_NUGGET.id()) return true;
+        // AutoEat selects its food from the food registry; depositing it would make the BOT starve at the farm spot.
+        return com.zenith.mc.food.FoodRegistry.REGISTRY.get(stack.getId()) != null;
     }
 
     /**
@@ -8983,6 +9186,7 @@ public class AutoEnchantModule extends Module {
         outputStored = false;
         flushing = false;
         returningExcessInput = false;
+        returningExcessInputToOutput = false;
         returningExcessBook = false;
         stockoutEvacuation = false;
         returnSlots = List.of();
