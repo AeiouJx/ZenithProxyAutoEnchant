@@ -3331,7 +3331,7 @@ public class AutoEnchantModule extends Module {
         if (fromRestock) {
             decideOnHandoff(stack);
             if (!grindRequired && failureReason == null && !operations.isEmpty()
-                && !applyResumePlan(catalog().enchantments(stack))) {
+                && !applyResumePlan(normalizedEnchants(stack))) {
                 // Same rule as for a carried piece: a half-done item taken out of a supply chest is kept and retried,
                 // not put back the moment one merge order does not line up.
                 parkCarried(failureReason == null ? "no merge order fits the fetched set" : failureReason);
@@ -3343,7 +3343,7 @@ public class AutoEnchantModule extends Module {
                 : grindRequired ? State.BATCH_GRIND : State.NEXT_BOOK;
             return;
         }
-        Map<String, Integer> current = catalog().enchantments(stack);
+        Map<String, Integer> current = normalizedEnchants(stack);
         trace("carried enchantments: {} | target: {}", describeEnchants(current), describeEnchants(targetEnchants));
         if (PLUGIN_CONFIG.renameOnly) {
             // The carried piece was fetched for its name, not for enchantments: go straight to the rename pass.
@@ -3398,34 +3398,55 @@ public class AutoEnchantModule extends Module {
     private enum PieceRoute {
         /** Cursed, or of a job/template that no longer exists: never worked on, leaves with the batch unload. */
         UNLOAD,
-        /** Non-blank and not exactly the template: the disenchant queue, then the enchant queue. */
+        /** Non-blank and not on the template's step order: the disenchant queue, then the enchant queue. */
         DISENCHANT,
-        /** Blank or already exactly the template: the enchant queue as it stands. */
+        /** Blank, on the template's step order, or already the template: the enchant queue as it stands. */
         ENCHANT
     }
 
     /**
-     * The single classification chain of the controller, applied to every piece the batch retrieves.
+     * The single classification chain of the controller, applied once to every piece the batch retrieves.
      *
      * <ol>
      *   <li>cursed (binding/vanishing) -&gt; unload queue, never ground and never merged;</li>
      *   <li>blank -&gt; enchant queue (a template exists for every piece the batch fetches);</li>
      *   <li>exactly the template (all target enchantments at the exact levels, nothing extra or missing) -&gt;
      *       enchant queue as it stands;</li>
+     *   <li>a step of the template's step order (the set the plan produces after 1..n-1 steps, at the exact
+     *       levels) -&gt; enchant queue, resumed from that step;</li>
      *   <li>anything else -&gt; disenchant queue first, then the enchant queue.</li>
      * </ol>
      *
-     * <p>"Exactly the template" is deliberately strict: a partial set, an extra enchantment or a wrong level is not
-     * resumed - it is disenchanted and rebuilt from blank, which keeps every piece of a batch on one step ladder.
+     * <p>The comparison is made along the merge tree order, not per enchantment: the batch applies one step to every
+     * piece in lockstep, so the set the BOT itself just produced is a step result and must never be sent back to the
+     * grindstone. A piece whose enchantments are not a step result - a wrong level, an extra enchantment, or the
+     * right enchantments in an order the plan never produces - is ground blank exactly once, right after it was
+     * fetched.
      */
     private PieceRoute classifyPiece(ItemStack piece) {
         if (piece == null) return PieceRoute.ENCHANT;
         if (isCursedPiece(piece)) return PieceRoute.UNLOAD;
         if (PLUGIN_CONFIG.renameOnly) return PieceRoute.ENCHANT;
-        Map<String, Integer> current = catalog().enchantments(piece);
+        Map<String, Integer> current = normalizedEnchants(piece);
         if (current.isEmpty()) return PieceRoute.ENCHANT;
         if (targetEnchants == null) targetEnchants = target == null ? Map.of() : targetEnchantsOf(target);
-        return current.equals(targetEnchants) ? PieceRoute.ENCHANT : PieceRoute.DISENCHANT;
+        if (current.equals(targetEnchants)) return PieceRoute.ENCHANT;
+        return onStepLadder(current) ? PieceRoute.ENCHANT : PieceRoute.DISENCHANT;
+    }
+
+    /**
+     * True when this set is exactly one of the template plan's step results.
+     *
+     * <p>The ladder is the plan of a blank piece ({@link #batchPlanSteps()}), the same order the batch walks. A piece
+     * that was enchanted step by step stands on it after every merge, which is what keeps the post-merge re-check
+     * from grinding work the BOT just did. Blank and fully finished sets are handled by {@link #classifyPiece}.
+     */
+    private boolean onStepLadder(Map<String, Integer> current) {
+        if (target == null || targetEnchants == null || targetEnchants.isEmpty() || renamePass) return false;
+        for (PlanStep step : batchPlanSteps()) {
+            if (step.carried().equals(current)) return true;
+        }
+        return false;
     }
 
     /** True when this piece has to be ground blank before it can walk the batch's step ladder. */
@@ -3446,21 +3467,13 @@ public class AutoEnchantModule extends Module {
     /** Same, for a piece judged by the batch pass ({@code batch} kept for call-site compatibility). */
     private String resetReason(ItemStack piece, boolean batch) {
         if (PLUGIN_CONFIG.renameOnly) return "rename-only mode, enchantments are not judged";
+        if (piece == null) return "nothing in hand";
         if (isCursedPiece(piece)) return "cursed, never worked on; unload queue";
-        Map<String, Integer> current = catalog().enchantments(piece);
+        Map<String, Integer> current = normalizedEnchants(piece);
         if (current.isEmpty()) return "blank, nothing to take off";
-        if (current.equals(targetEnchants)) return "already matches the target";
-        if (!withinPlan(current)) return "carries " + describeEnchants(current) + " outside the target, reset needed";
-        return "carries " + describeEnchants(current) + " but not the exact template, reset needed";
-    }
-
-    /** True when every enchantment the enchantItem carries is part of the plan and no higher than the planned level. */
-    private boolean withinPlan(Map<String, Integer> current) {
-        for (var entry : current.entrySet()) {
-            Integer wanted = targetEnchants.get(EnchantPresetCatalog.shortId(entry.getKey()));
-            if (wanted == null || entry.getValue() > wanted) return false;
-        }
-        return true;
+        if (targetEnchants != null && current.equals(targetEnchants)) return "already matches the target";
+        if (onStepLadder(current)) return "carries " + describeEnchants(current) + ", a step of the template; continuing";
+        return "carries " + describeEnchants(current) + " outside the template's step order, reset needed";
     }
 
     private void beginOpen() {
@@ -3640,7 +3653,7 @@ public class AutoEnchantModule extends Module {
         trace("handoff: grindRequired={} current={}", grindRequired, describeEnchants(catalog().enchantments(chosen)));
         // An empty plan here means the enchantItem already matches the target; it is unloaded untouched (or renamed only).
         if (!grindRequired && failureReason == null && !operations.isEmpty()) {
-            if (!applyResumePlan(catalog().enchantments(chosen))) markAttempt();
+            if (!applyResumePlan(normalizedEnchants(chosen))) markAttempt();
         }
         state = State.RESTOCK_INPUT_TAKE;
     }
@@ -3696,7 +3709,7 @@ public class AutoEnchantModule extends Module {
             setWorkflowStatus("Rename-only mode; skipping the enchant check");
             return;
         }
-        Map<String, Integer> current = catalog().enchantments(item);
+        Map<String, Integer> current = normalizedEnchants(item);
         trace("reset check: {} -> {}", describeItem(item), resetReason(item));
         if (current.isEmpty()) {
             setWorkflowStatus("Fetched a blank item; enchanting from scratch");
@@ -4225,11 +4238,11 @@ public class AutoEnchantModule extends Module {
      * Runs the batch's disenchant queue, once the batch is in the bag and before any book is fetched.
      *
      * <p>Every carried piece of the job is classified on its own (see {@link #classifyPiece}): cursed pieces are left
-     * for the unload queue, blank pieces and pieces already exactly matching the template go straight to the enchant
-     * queue, and everything else - a partial set, an extra enchantment or a wrong level - is ground. The grinding
-     * itself runs in <em>one</em> contiguous grindstone pass for the whole queue - ten pieces cost one walk and one
-     * window instead of ten - and afterwards the batch returns to the per-piece enchanting loop, which now sees every
-     * piece as blank and fetches the books the whole batch needs in a single campaign.
+     * for the unload queue, blank pieces, pieces already matching the template and pieces standing on one of the
+     * template's merge steps go straight to the enchant queue, and only a set the plan never produces - a wrong level,
+     * an extra enchantment or the right enchantments in the wrong order - is ground. The grinding itself runs in
+     * <em>one</em> contiguous grindstone pass for the whole queue - ten pieces cost one walk and one window instead of
+     * ten - and afterwards the batch returns to the per-piece enchanting loop.
      */
     private void beginBatchGrind() {
         if (target == null && enchantTask != null) target = enchantTask;
@@ -4379,9 +4392,9 @@ public class AutoEnchantModule extends Module {
             state = State.NEXT_BOOK;
             return;
         }
-        // The decision belongs to the piece in hand, so it is re-made here instead of trusting the flag: a piece that
-        // is blank or that carries nothing but template enchantments must not take the trip at all, even if the flag
-        // was set for another sword of the same batch. This is the last gate before the grindstone is opened.
+        // The same classification is applied again here as the last gate before the grindstone is opened. It compares
+        // along the template's step order, so it agrees with the decision made when the piece was retrieved: a piece
+        // the BOT has enchanted one step at a time is a step result and never takes the trip.
         if (targetEnchants == null && target != null) deriveTargetEnchants();
         if (itemSnapshot == null || !needsReset(itemSnapshot)) {
             grindRequired = false;
