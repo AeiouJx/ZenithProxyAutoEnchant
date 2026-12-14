@@ -43,29 +43,24 @@ public class AutoEnchantCommand extends Command {
                 "list",
                 "set help",
                 "waitForInteractTimeout <ticks>",
+                "logTradeStatusToDiscord on/off",
                 "actionDelay <ticks>",
                 "restartDelay <ticks>",
                 "openRetry <ticks>",
                 "experienceSource <none/kill/exp>",
-                "logTradeStatusToDiscord on/off",
                 "renameOnly on/off",
-                "grindstone <x> <y> <z>",
                 "ExpFarmSpot <x> <y> <z>",
+                "grindstone <x> <y> <z>",
                 "anvil <x> <y> <z>",
                 "anvilChest <x> <y> <z>",
                 "craftingTable <x> <y> <z>",
                 "killWindow <ticks>",
                 "killGap <ticks>",
                 "killMinKills <kills>",
-                "repair on/off",
-                "repairTimeout <seconds>",
                 "scan",
                 "scanRange <horizontal> <vertical>",
                 "anvilRestock <stacks>",
-                "batchSize <count>",
-                "batchOrder <row/step>",
-                "stats",
-                "stats reset"
+                "batchSize <count>"
             )
             .build();
     }
@@ -95,17 +90,17 @@ public class AutoEnchantCommand extends Command {
                             c.getSource().getEmbed()
                                 .addField("Block At Output Pos", storeChestBlock.name());
                         }
-                        var enchant = new AutoEnchantConfig.Enchant();
-                        enchant.item = AutoEnchantConfig.shortId(enchantItem);
-                        enchant.inputItemChest = inputItemPos;
-                        enchant.outputChest = storeChestPos;
+                        var enchantTask = new AutoEnchantConfig.EnchantTask();
+                        enchantTask.item = AutoEnchantConfig.shortId(enchantItem);
+                        enchantTask.inputItemChest = inputItemPos;
+                        enchantTask.outputChest = storeChestPos;
                         inEventLoop(() -> {
-                            PLUGIN_CONFIG.enchants.put(id, enchant);
-                            MODULE.get(AutoEnchantModule.class).onTradeListChange();
+                            PLUGIN_CONFIG.enchantTasks.put(id, enchantTask);
+                            MODULE.get(AutoEnchantModule.class).onEnchantListChange();
                         });
                         c.getSource().getEmbed()
                             .title("Enchant Added")
-                            .description(printEnchant(id, enchant));
+                            .description(printEnchant(id, enchantTask));
             }))))
             .then(literal("set")
                 .then(literal("help").executes(c-> {
@@ -117,8 +112,7 @@ public class AutoEnchantCommand extends Command {
                         "set <id> renameName set <name> | clear",
                         "set <id> outputEnchants add <enchantment> <level>",
                         "set <id> outputEnchants del <enchantment>",
-                        "set <id> outputEnchants clear | list",
-                        "set <id> postEnchantStore <none/to_restock/to_overflow>"
+                        "set <id> outputEnchants clear | list"
                     );
                     c.getSource().getEmbed()
                         .title("Enchant Settings")
@@ -128,7 +122,7 @@ public class AutoEnchantCommand extends Command {
                 .then(argument("id", wordWithChars())
                     .then(argument("enchantToggle", toggle()).executes(c-> {
                         var id = CustomStringArgumentType.getString(c, "id");
-                        if (!PLUGIN_CONFIG.enchants.containsKey(id)) {
+                        if (!PLUGIN_CONFIG.enchantTasks.containsKey(id)) {
                             c.getSource().getEmbed()
                                 .title("Enchant ID Not Found")
                                 .addField("Enchant ID", id)
@@ -136,20 +130,19 @@ public class AutoEnchantCommand extends Command {
                             c.getSource().getData().put("list", true);
                             return ERROR;
                         }
-                        var enchant = PLUGIN_CONFIG.enchants.get(id);
-                        enchant.enabled = getToggle(c, "enchantToggle");
-                        if (enchant.enabled) enchant.disabledForMissingBooks = false;
+                        var enchantTask = PLUGIN_CONFIG.enchantTasks.get(id);
+                        enchantTask.enabled = getToggle(c, "enchantToggle");
                         c.getSource().getEmbed()
-                            .title("Trade " + toggleStrCaps(enchant.enabled))
-                            .description(printEnchant(id, enchant));
+                            .title("Trade " + toggleStrCaps(enchantTask.enabled))
+                            .description(printEnchant(id, enchantTask));
                         inEventLoop(() -> {
-                            MODULE.get(AutoEnchantModule.class).onTradeListChange();
+                            MODULE.get(AutoEnchantModule.class).onEnchantListChange();
                         });
                         return OK;
                     }))
                     .then(argument("enchantItem", enumStrings(EquipmentType.values())).executes(c-> {
                         var id = CustomStringArgumentType.getString(c, "id");
-                        if (!PLUGIN_CONFIG.enchants.containsKey(id)) {
+                        if (!PLUGIN_CONFIG.enchantTasks.containsKey(id)) {
                             c.getSource().getEmbed()
                                 .title("Enchant ID Not Found")
                                 .addField("Enchant ID", id)
@@ -157,18 +150,18 @@ public class AutoEnchantCommand extends Command {
                             c.getSource().getData().put("list", true);
                             return ERROR;
                         }
-                        var enchant = PLUGIN_CONFIG.enchants.get(id);
+                        var enchantTask = PLUGIN_CONFIG.enchantTasks.get(id);
                         var enchantItem = getString(c, "enchantItem");
-                        enchant.item = AutoEnchantConfig.shortId(enchantItem);
-                        inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onTradeListChange());
+                        enchantTask.item = AutoEnchantConfig.shortId(enchantItem);
+                        inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onEnchantListChange());
                         c.getSource().getEmbed()
                             .title("Enchant Item Set")
-                            .description(printEnchant(id, enchant));
+                            .description(printEnchant(id, enchantTask));
                         return OK;
                     }))
                     .then(literal("inputItemChest").then(argument("inputItemChest", blockPos()).executes(c -> {
                         var id = CustomStringArgumentType.getString(c, "id");
-                        if (!PLUGIN_CONFIG.enchants.containsKey(id)) {
+                        if (!PLUGIN_CONFIG.enchantTasks.containsKey(id)) {
                             c.getSource().getEmbed()
                                 .title("Enchant ID Not Found")
                                 .addField("Enchant ID", id)
@@ -176,23 +169,23 @@ public class AutoEnchantCommand extends Command {
                             c.getSource().getData().put("list", true);
                             return ERROR;
                         }
-                        var enchant = PLUGIN_CONFIG.enchants.get(id);
+                        var enchantTask = PLUGIN_CONFIG.enchantTasks.get(id);
                         var inputItemChest = getBlockPos(c, "inputItemChest");
                         if (World.isChunkLoadedBlockPos(inputItemChest.x(), inputItemChest.z())) {
                             var inputChestBlock = World.getBlock(inputItemChest);
                             c.getSource().getEmbed()
                                 .addField("Block At Input Pos", inputChestBlock.name());
                         }
-                        enchant.inputItemChest = inputItemChest;
-                        inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onTradeListChange());
+                        enchantTask.inputItemChest = inputItemChest;
+                        inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onEnchantListChange());
                         c.getSource().getEmbed()
                             .title("Input Item Chest Set")
-                            .description(printEnchant(id, enchant));
+                            .description(printEnchant(id, enchantTask));
                         return OK;
                     })))
                     .then(literal("outputChest").then(argument("outputChest", blockPos()).executes(c -> {
                         var id = CustomStringArgumentType.getString(c, "id");
-                        if (!PLUGIN_CONFIG.enchants.containsKey(id)) {
+                        if (!PLUGIN_CONFIG.enchantTasks.containsKey(id)) {
                             c.getSource().getEmbed()
                                 .title("Enchant ID Not Found")
                                 .addField("Enchant ID", id)
@@ -200,24 +193,24 @@ public class AutoEnchantCommand extends Command {
                             c.getSource().getData().put("list", true);
                             return ERROR;
                         }
-                        var enchant = PLUGIN_CONFIG.enchants.get(id);
+                        var enchantTask = PLUGIN_CONFIG.enchantTasks.get(id);
                         var outputChest = getBlockPos(c, "outputChest");
                         if (World.isChunkLoadedBlockPos(outputChest.x(), outputChest.z())) {
                             var inputChestBlock = World.getBlock(outputChest);
                             c.getSource().getEmbed()
                                 .addField("Block At Input Pos", inputChestBlock.name());
                         }
-                        enchant.outputChest = outputChest;
-                        inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onTradeListChange());
+                        enchantTask.outputChest = outputChest;
+                        inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onEnchantListChange());
                         c.getSource().getEmbed()
                             .title("Output Chest Set")
-                            .description(printEnchant(id, enchant));
+                            .description(printEnchant(id, enchantTask));
                         return OK;
                     })))
                     .then(literal("renameName")
                         .then(literal("set").then(argument("name", wordWithChars()).executes(c-> {
                         var id = CustomStringArgumentType.getString(c, "id");
-                        if (!PLUGIN_CONFIG.enchants.containsKey(id)) {
+                        if (!PLUGIN_CONFIG.enchantTasks.containsKey(id)) {
                             c.getSource().getEmbed()
                                 .title("Enchant ID Not Found")
                                 .addField("Enchant ID", id)
@@ -225,19 +218,19 @@ public class AutoEnchantCommand extends Command {
                             c.getSource().getData().put("list", true);
                             return ERROR;
                         }
-                        var enchant = PLUGIN_CONFIG.enchants.get(id);
+                        var enchantTask = PLUGIN_CONFIG.enchantTasks.get(id);
                         var renameName = CustomStringArgumentType.getString(c, "name");
-                        enchant.renameName = renameName;
-                        inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onTradeListChange());
+                        enchantTask.itemName = renameName;
+                        inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onEnchantListChange());
                         c.getSource().getEmbed()
                             .title("Name Set")
                             .addField("Rename", renameName)
-                            .description(printEnchant(id, enchant));
+                            .description(printEnchant(id, enchantTask));
                         return OK;
                         })))
                         .then(literal("clear").executes(c -> {
                             var id = CustomStringArgumentType.getString(c, "id");
-                            if (!PLUGIN_CONFIG.enchants.containsKey(id)) {
+                            if (!PLUGIN_CONFIG.enchantTasks.containsKey(id)) {
                                 c.getSource().getEmbed()
                                     .title("Enchant ID Not Found")
                                     .addField("Enchant ID", id)
@@ -245,12 +238,12 @@ public class AutoEnchantCommand extends Command {
                                 c.getSource().getData().put("list", true);
                                 return ERROR;
                             }
-                            var enchant = PLUGIN_CONFIG.enchants.get(id);
-                            enchant.renameName = "";
-                            inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onTradeListChange());
+                            var enchantTask = PLUGIN_CONFIG.enchantTasks.get(id);
+                            enchantTask.itemName = "";
+                            inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onEnchantListChange());
                             c.getSource().getEmbed()
                                 .title("Name clear")
-                                .description(printEnchant(id, enchant));
+                                .description(printEnchant(id, enchantTask));
                             c.getSource().getData().put("list", true);
                             return OK;
                         }))
@@ -258,7 +251,7 @@ public class AutoEnchantCommand extends Command {
                     .then(literal("outputEnchants")
                         .then(literal("add").then(argument("enchant", enchantment()).then(argument("level", integer(1)).executes(c -> {
                             var id = CustomStringArgumentType.getString(c, "id");
-                            if (!PLUGIN_CONFIG.enchants.containsKey(id)) {
+                            if (!PLUGIN_CONFIG.enchantTasks.containsKey(id)) {
                                 c.getSource().getEmbed()
                                     .title("Enchant ID Not Found")
                                     .addField("ID", id)
@@ -266,20 +259,20 @@ public class AutoEnchantCommand extends Command {
                                 c.getSource().getData().put("list", true);
                                 return ERROR;
                             }
-                            var enchant = PLUGIN_CONFIG.enchants.get(id);
+                            var enchantTask = PLUGIN_CONFIG.enchantTasks.get(id);
                             var enchantment = getEnchantment(c, "enchant");
                             var level = getInteger(c, "level");
-                            enchant.itemEnchantments.put(AutoEnchantConfig.shortId(enchantment.name()), level);
-                            inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onTradeListChange());
+                            enchantTask.itemEnchantments.put(AutoEnchantConfig.shortId(enchantment.name()), level);
+                            inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onEnchantListChange());
                             c.getSource().getEmbed()
                                 .title("Output Enchantment Added")
-                                .description(printEnchantEnchantments(enchant));
+                                .description(printEnchantTaskEnchantments(enchantTask));
                             c.getSource().getData().put("list", true);
                             return OK;
                         }))))
                         .then(literal("del").then(argument("enchant", enchantment()).executes(c -> {
                             var id = CustomStringArgumentType.getString(c, "id");
-                            if (!PLUGIN_CONFIG.enchants.containsKey(id)) {
+                            if (!PLUGIN_CONFIG.enchantTasks.containsKey(id)) {
                                 c.getSource().getEmbed()
                                     .title("Enchant ID Not Found")
                                     .addField("ID", id)
@@ -287,101 +280,83 @@ public class AutoEnchantCommand extends Command {
                                 c.getSource().getData().put("list", true);
                                 return ERROR;
                             }
-                            var enchant = PLUGIN_CONFIG.enchants.get(id);
+                            var enchant = PLUGIN_CONFIG.enchantTasks.get(id);
                             var enchantment = getEnchantment(c, "enchant");
                             enchant.itemEnchantments.remove(AutoEnchantConfig.shortId(enchantment.name()));
-                            inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onTradeListChange());
+                            inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onEnchantListChange());
                             c.getSource().getEmbed()
                                 .title("Output Enchantment Removed")
-                                .description(printEnchantEnchantments(enchant));
+                                .description(printEnchantTaskEnchantments(enchant));
                             c.getSource().getData().put("list", true);
                             return OK;
                         })))
                         .then(literal("clear").executes(c -> {
                             var id = CustomStringArgumentType.getString(c, "id");
-                            if (!PLUGIN_CONFIG.enchants.containsKey(id)) {
+                            if (!PLUGIN_CONFIG.enchantTasks.containsKey(id)) {
                                 c.getSource().getEmbed()
-                                    .title("Enchant ID Not Found")
+                                    .title("EnchantTask ID Not Found")
                                     .addField("ID", id)
                                     .description(printAllEnchants());
                                 c.getSource().getData().put("list", true);
                                 return ERROR;
                             }
-                            var enchant = PLUGIN_CONFIG.enchants.get(id);
-                            enchant.itemEnchantments.clear();
-                            inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onTradeListChange());
+                            var enchantTask = PLUGIN_CONFIG.enchantTasks.get(id);
+                            enchantTask.itemEnchantments.clear();
+                            inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onEnchantListChange());
                             c.getSource().getEmbed()
                                 .title("Enchantments Cleared")
-                                .description(printEnchantEnchantments(enchant));
+                                .description(printEnchantTaskEnchantments(enchantTask));
                             c.getSource().getData().put("list", true);
                             return OK;
                         }))
                         .then(literal("list").executes(c -> {
                             var id = CustomStringArgumentType.getString(c, "id");
-                            if (!PLUGIN_CONFIG.enchants.containsKey(id)) {
+                            if (!PLUGIN_CONFIG.enchantTasks.containsKey(id)) {
                                 c.getSource().getEmbed()
-                                    .title("Enchant ID Not Found")
+                                    .title("EnchantTask ID Not Found")
                                     .addField("ID", id);
                                 return ERROR;
                             }
-                            var enchant = PLUGIN_CONFIG.enchants.get(id);
+                            var enchantTask = PLUGIN_CONFIG.enchantTasks.get(id);
                             c.getSource().getEmbed()
-                                .title("Enchantment List")
-                                .description(printEnchantEnchantments(enchant));
+                                .title("Enchantments List")
+                                .description(printEnchantTaskEnchantments(enchantTask));
                             c.getSource().getData().put("list", true);
                             return OK;
                         })))
-                    .then(literal("postEnchantStore").then(argument("postEnchantStoreMode", enumStrings(AutoEnchantConfig.Enchant.PostEnchantStoreMode.values())).executes(c -> {
-                        var id = CustomStringArgumentType.getString(c, "id");
-                        if (!PLUGIN_CONFIG.enchants.containsKey(id)) {
-                            c.getSource().getEmbed()
-                                .title("Trade ID Not Found")
-                                .addField("ID", id)
-                                .description(printAllEnchants());
-                            c.getSource().getData().put("list", true);
-                            return ERROR;
-                        }
-                        var mode = AutoEnchantConfig.Enchant.PostEnchantStoreMode.valueOf(getString(c, "postEnchantStoreMode").toUpperCase());
-                        var enchant = PLUGIN_CONFIG.enchants.get(id);
-                        enchant.postEnchantStoreMode = mode;
-                        inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onTradeListChange());
-                        c.getSource().getEmbed()
-                            .title("Post Enchant Store Mode Set");
-                        return OK;
-                    })))
                 )
             )
             .then(literal("del").then(argument("id", wordWithChars()).executes(c -> {
                 var id = CustomStringArgumentType.getString(c, "id");
-                if (!PLUGIN_CONFIG.enchants.containsKey(id)) {
+                if (!PLUGIN_CONFIG.enchantTasks.containsKey(id)) {
                     c.getSource().getEmbed()
-                        .title("Enchant ID Not Found")
+                        .title("EnchantTask ID Not Found")
                         .addField("ID", id)
                         .description(printAllEnchants());
                     c.getSource().getData().put("list", true);
                     return ERROR;
                 }
                 inEventLoop(() -> {
-                    PLUGIN_CONFIG.enchants.remove(id);
-                    MODULE.get(AutoEnchantModule.class).onTradeListChange();
+                    PLUGIN_CONFIG.enchantTasks.remove(id);
+                    MODULE.get(AutoEnchantModule.class).onEnchantListChange();
                 });
                 c.getSource().getEmbed()
-                    .title("Enchant Removed")
+                    .title("EnchantTask Removed")
                     .description(printAllEnchants());
                 c.getSource().getData().put("list", true);
                 return OK;
             })))
             .then(literal("clear").executes(c -> {
                 inEventLoop(() -> {
-                    PLUGIN_CONFIG.enchants.clear();
-                    MODULE.get(AutoEnchantModule.class).onTradeListChange();
+                    PLUGIN_CONFIG.enchantTasks.clear();
+                    MODULE.get(AutoEnchantModule.class).onEnchantListChange();
                 });
                 c.getSource().getEmbed()
-                    .title("Enchant Cleared");
+                    .title("EnchantTask Cleared");
             }))
             .then(literal("list").executes(c -> {
                 c.getSource().getEmbed()
-                    .title("Enchant List")
+                    .title("EnchantTask List")
                     .description(printAllEnchants());
                 c.getSource().getData().put("list", true);
             }))
@@ -391,24 +366,18 @@ public class AutoEnchantCommand extends Command {
                     .title("Wait For Interact Timeout Set");
             })))
             .then(literal("actionDelay").then(argument("ticks", time()).executes(c -> {
-                // Delay between the actions of one submitted request: the server sees the clicks of a stack move as
-                // separate, human-paced interactions instead of one burst.
-                PLUGIN_CONFIG.actionDelay = getInteger(c, "ticks");
+                PLUGIN_CONFIG.actionDelayTicks = getInteger(c, "ticks");
                 c.getSource().getEmbed()
                     .title("Operation Delay Set")
-                    .addField("Delay", PLUGIN_CONFIG.actionDelay + " ticks between queued actions");
+                    .addField("Delay", PLUGIN_CONFIG.actionDelayTicks + " ticks between queued actions");
             })))
             .then(literal("restartDelay").then(argument("ticks", time()).executes(c -> {
-                // Backoff after a failed step or a stuck transaction before the next item is picked up.
-                PLUGIN_CONFIG.restartDelay = getInteger(c, "ticks");
+                PLUGIN_CONFIG.restartDelayTicks = getInteger(c, "ticks");
                 c.getSource().getEmbed()
                     .title("Restart Delay Set")
-                    .addField("Delay", PLUGIN_CONFIG.restartDelay + " ticks before retrying after a failure");
+                    .addField("Delay", PLUGIN_CONFIG.restartDelayTicks + " ticks before retrying after a failure");
             })))
             .then(literal("openRetry").then(argument("ticks", time()).executes(c -> {
-                // Round trip of one open click, not the failure backoff: how long a right click on a chest / anvil /
-                // grindstone waits for the window before the click is sent again. Tune it against the
-                // "open latency ... misses" line in the log.
                 PLUGIN_CONFIG.openRetryTicks = Math.max(1, getInteger(c, "ticks"));
                 c.getSource().getEmbed()
                     .title("Open Retry Set")
@@ -419,7 +388,7 @@ public class AutoEnchantCommand extends Command {
                 .then(argument("source", enumStrings(AutoEnchantConfig.ExperienceSource.values())).executes(c -> {
                     var source = AutoEnchantConfig.ExperienceSource.valueOf(getString(c, "source").toUpperCase());
                     PLUGIN_CONFIG.experienceSource = source;
-                    inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onTradeListChange());
+                    inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onEnchantListChange());
                     c.getSource().getEmbed()
                         .title("Experience Source Set")
                         .addField("Source", source.name().toLowerCase());
@@ -430,13 +399,11 @@ public class AutoEnchantCommand extends Command {
                     .title("Log Trade Status To Discord " + toggleStrCaps(PLUGIN_CONFIG.logTradeStatusToDiscord));
             })))
             .then(literal("renameOnly").then(argument("toggle", toggle()).executes(c -> {
-                // "不附魔仅改名": fetch, rename, unload - without a single merge. Existing enchantments are left alone,
-                // and a job needs no target enchantments while this is on.
                 PLUGIN_CONFIG.renameOnly = getToggle(c, "toggle");
-                inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onTradeListChange());
+                inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onEnchantListChange());
                 c.getSource().getEmbed()
                     .title("Rename Only " + toggleStrCaps(PLUGIN_CONFIG.renameOnly))
-                    .addField("Mode", PLUGIN_CONFIG.renameOnly
+                    .addField("Effect", PLUGIN_CONFIG.renameOnly
                         ? "items are only renamed; no enchantment is applied"
                         : "items are enchanted to their target set", false);
             })))
@@ -475,7 +442,7 @@ public class AutoEnchantCommand extends Command {
                         .addField("Block At Anvil Pos", World.getBlock(anvilPos).name());
                 }
                 PLUGIN_CONFIG.anvil = anvilPos;
-                inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onTradeListChange());
+                inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onEnchantListChange());
                 c.getSource().getEmbed()
                     .title("Anvil Set")
                     .addField("Position", anvilPos)
@@ -490,7 +457,7 @@ public class AutoEnchantCommand extends Command {
                         .addField("Block At AnvilChest Pos", World.getBlock(anvilChestPos).name());
                 }
                 PLUGIN_CONFIG.anvilChest = anvilChestPos;
-                inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onTradeListChange());
+                inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onEnchantListChange());
                 c.getSource().getEmbed()
                     .title("AnvilChest Set")
                     .addField("Position", anvilChestPos)
@@ -505,7 +472,7 @@ public class AutoEnchantCommand extends Command {
                         .addField("Block At CraftingTable Pos", World.getBlock(tablePos).name());
                 }
                 PLUGIN_CONFIG.craftingTable = tablePos;
-                inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onTradeListChange());
+                inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onEnchantListChange());
                 c.getSource().getEmbed()
                     .title("Crafting Table Set")
                     .addField("Position", tablePos)
@@ -551,26 +518,6 @@ public class AutoEnchantCommand extends Command {
                     .addField("Applies", "kill experience source only", false);
                 return OK;
             })))
-            .then(literal("repair").then(argument("toggle", toggle()).executes(c -> {
-                // Mending repair pass before a batch is unloaded: each damaged finished product goes into the
-                // offhand in turn while KillAura clears the exp spot, then the batch leaves at full durability.
-                PLUGIN_CONFIG.repairMendingBeforeUnload = getToggle(c, "toggle");
-                c.getSource().getEmbed()
-                    .title("Mending Repair Before Unload " + toggleStrCaps(PLUGIN_CONFIG.repairMendingBeforeUnload))
-                    .addField("Applies", "finished products carrying Mending that are damaged; the BOT's AutoTotem "
-                        + "and AutoMend are switched off for the pass", false);
-                return OK;
-            })))
-            .then(literal("repairTimeout").then(argument("seconds", integer(10, 3600)).executes(c -> {
-                long seconds = getInteger(c, "seconds");
-                PLUGIN_CONFIG.repairMendingTimeoutSeconds = seconds;
-                c.getSource().getEmbed()
-                    .title("Repair Timeout Set")
-                    .addField("Per piece", seconds + "s", true)
-                    .addField("Applies", "a piece that gains no durability for 30s is skipped; two in a row end "
-                        + "the pass and the batch is unloaded as it is", false);
-                return OK;
-            })))
             .then(literal("anvilRestock")
                 .executes(context -> {
                     context.getSource().getEmbed().title("Anvil Restock")
@@ -587,53 +534,15 @@ public class AutoEnchantCommand extends Command {
                     return OK;
             })))
             .then(literal("batchSize")
-                .executes(context -> { showBatchSize(context); return OK; })
                 .then(argument("count", integer(1, 32)).executes(context -> {
                     int count = getInteger(context, "count");
                     PLUGIN_CONFIG.batchSize = count;
                     context.getSource().getEmbed().title("Batch Size Updated")
                         .addField("Pieces per batch", Integer.toString(count))
-                        .addField("Applies", count + " pieces of one equipment per batch (bag is topped up to this "
-                            + "number, counting what is already carried); " + batchOrderHint(), false);
+                        .addField("Applies", count + " pieces of one equipment per batch; execution follows the "
+                            + "scanned enchantment tree step by step.", false);
                     return OK;
-                })))
-            // Old name kept as a hidden alias so existing macros keep working.
-            .then(literal("inputItemRestockStacks")
-                .executes(context -> { showBatchSize(context); return OK; })
-                .then(argument("count", integer(1, 32)).executes(context -> {
-                    int count = getInteger(context, "count");
-                    PLUGIN_CONFIG.batchSize = count;
-                    context.getSource().getEmbed().title("Batch Size Updated")
-                        .addField("Pieces per batch", Integer.toString(count))
-                        .addField("Applies", count + " pieces of one equipment per batch (bag is topped up to this "
-                            + "number, counting what is already carried); " + batchOrderHint(), false);
-                    return OK;
-                })))
-            .then(literal("batchOrder")
-                .executes(context -> {
-                    context.getSource().getEmbed().title("Batch Order")
-                        .addField("Order", PLUGIN_CONFIG.batchOrder.name().toLowerCase(), true)
-                        .addField("Usage", "autoEnchant batchOrder <row/step>", false)
-                        .addField("Applies", batchOrderHint(), false);
-                    return OK;
-                })
-                .then(argument("order", enumStrings(AutoEnchantConfig.BatchOrder.values())).executes(context -> {
-                    var order = AutoEnchantConfig.BatchOrder.valueOf(getString(context, "order").toUpperCase());
-                    PLUGIN_CONFIG.batchOrder = order;
-                    inEventLoop(() -> MODULE.get(AutoEnchantModule.class).onTradeListChange());
-                    context.getSource().getEmbed().title("Batch Order Set")
-                        .addField("Order", order.name().toLowerCase(), true)
-                        .addField("Applies", batchOrderHint(), false);
-                    return OK;
-                })))
-            .then(literal("stats")
-                .executes(context -> { showStats(context); return OK; })
-                .then(literal("reset").executes(context -> {
-                    MODULE.get(AutoEnchantModule.class).resetStats();
-                    context.getSource().getEmbed().title("Enchant Stats Reset")
-                        .addField("Counters", "cleared - the next finished piece starts a fresh measurement", false);
-                    return OK;
-                })))
+            })))
             .then(literal("scanRange")
                 .then(argument("horizontal", integer(1, 256)).executes(c -> {
                     PLUGIN_CONFIG.scanHorizontalBlocks = getInteger(c, "horizontal");
@@ -659,9 +568,10 @@ public class AutoEnchantCommand extends Command {
                 var embed = context.getSource().getEmbed().title("Auto Enchant Scan").addField("Result", module.status(), false);
                 if (!module.markerProblems().isEmpty()) embed.addField("Marker issues", String.join("\n", module.markerProblems()), false);
                 embed.addField("Note", "A frame showing equipment is the template for that enchantItem: its enchantments "
-                    + "become the target set (a wiki leaf tree match = PRESET, otherwise CUSTOM) and its custom name "
-                    + "becomes the rename target. The frame itself is the switch - there is no lamp: a template on "
-                    + "the platform enables its job, a template that was taken down disables it (never deletes it). "
+                    + "become the exact target set (all target enchantments at those exact levels, nothing extra or "
+                    + "missing) and its custom name becomes the rename target. The frame itself is the switch - there "
+                    + "is no lamp: a template on the platform enables its job, a template that was taken down disables "
+                    + "it in place (never deletes it). "
                     + "Every marker binds the block the frame is mounted on when that block is a container, otherwise "
                     + "the first container below it: redstone dust = shared blank pickup chest, redstone block = shared "
                     + "deposit chest (finished, half-done and failed pieces), an anvil item = anvil supply chest, an "
@@ -677,8 +587,8 @@ public class AutoEnchantCommand extends Command {
             ctx.getEmbed()
                 .addField("AutoEnchant", toggleStr(PLUGIN_CONFIG.enabled))
                 .addField("Wait For Interact Timeout", PLUGIN_CONFIG.waitForInteractTimeoutTicks + " ticks")
-                .addField("Action Delay", PLUGIN_CONFIG.actionDelay + " ticks")
-                .addField("Restart Delay", PLUGIN_CONFIG.restartDelay + " ticks")
+                .addField("Action Delay", PLUGIN_CONFIG.actionDelayTicks + " ticks")
+                .addField("Restart Delay", PLUGIN_CONFIG.restartDelayTicks + " ticks")
                 .addField("Open Retry", PLUGIN_CONFIG.openRetryTicks + " ticks per open click")
                 .addField("Experience Source", PLUGIN_CONFIG.experienceSource.name().toLowerCase())
                 .addField("Rename Only", PLUGIN_CONFIG.renameOnly)
@@ -687,7 +597,7 @@ public class AutoEnchantCommand extends Command {
                     PLUGIN_CONFIG.killWindowTicks * 50L / 1000.0, PLUGIN_CONFIG.killWindowIntervalTicks * 50L / 1000.0))
                 .addField("Kill Min Kills", PLUGIN_CONFIG.killWindowMinKills + " per window")
                 .addField("Batch Size (pieces/books)", PLUGIN_CONFIG.batchSize)
-                .addField("Batch Order", PLUGIN_CONFIG.batchOrder.name().toLowerCase())
+                .addField("Batch Order", "tree step order")
                 .addField("Throughput", MODULE.get(AutoEnchantModule.class).statsSummary())
                 .addField("Grindstone", PLUGIN_CONFIG.grindstone)
                 .addField("Anvil", PLUGIN_CONFIG.anvil)
@@ -698,33 +608,6 @@ public class AutoEnchantCommand extends Command {
         }
         ctx.getEmbed()
             .primaryColor();
-    }
-
-    /** Throughput view: per-piece rate and the time one full shulker box (27 pieces) takes. */
-    private void showStats(com.mojang.brigadier.context.CommandContext<CommandContext> context) {
-        var embed = context.getSource().getEmbed().title("Enchant Throughput");
-        for (var field : MODULE.get(AutoEnchantModule.class).statsFields().entrySet()) {
-            embed.addField(field.getKey(), field.getValue(), false);
-        }
-        embed.addField("Reset", "autoEnchant stats reset", false);
-    }
-
-    /** Shared view for the new batchSize command and its old inputItemRestockStacks alias. */
-    private void showBatchSize(com.mojang.brigadier.context.CommandContext<CommandContext> context) {
-        context.getSource().getEmbed().title("Batch Size")
-            .addField("Pieces per batch", Integer.toString(PLUGIN_CONFIG.batchSize))
-            .addField("Usage", "autoEnchant batchSize <1-32>", false)
-            .addField("Applies", "Global: how many pieces of one equipment are enchanted per batch. Restocks top the "
-                + "bag up to this number, counting pieces already carried. " + batchOrderHint(), false);
-    }
-
-    /** One line that tells the operator what the current batch order costs in book chest visits. */
-    private String batchOrderHint() {
-        return PLUGIN_CONFIG.batchOrder == AutoEnchantConfig.BatchOrder.STEP
-            ? "step order: every piece advances by one merge step, so only that step's one or two book types are "
-                + "carried and the batch can be much larger than in row order (10+ pieces are fine)"
-            : "row order: one piece is finished before the next, so all of its books are carried at once "
-                + "(keep the batch at 4 or less - each piece needs 7 book slots)";
     }
 
     void inEventLoop(Runnable task) {
@@ -745,35 +628,33 @@ public class AutoEnchantCommand extends Command {
         }
     }
 
-    public String printEnchant(String id, AutoEnchantConfig.Enchant enchant) {
+    public String printEnchant(String id, AutoEnchantConfig.EnchantTask enchantTask) {
         StringBuilder sb = new StringBuilder();
         sb
             .append("`")
             .append(id)
             .append("`: [")
-            .append(AutoEnchantConfig.shortId(enchant.item))
+            .append(AutoEnchantConfig.shortId(enchantTask.item))
             .append("] ")
-            .append("`").append(enchant.inputItemChest).append("`");
+            .append("`").append(enchantTask.inputItemChest).append("`");
         sb.append(" -> ");
-        sb.append("`").append(enchant.outputChest).append("`");
+        sb.append("`").append(enchantTask.outputChest).append("`");
         // The anvil name field content: a real name, or (clear) when an empty name is written to strip it.
         sb.append(" name=");
-        sb.append(enchant.getRenameName().isEmpty() ? "(clear)" : "\"" + enchant.getRenameName() + "\"");
-        if (!enchant.itemEnchantments.isEmpty()) {
-            sb.append(' ').append('[').append(printEnchantEnchantments(enchant)).append(']');
+        sb.append(enchantTask.getRenameName().isEmpty() ? "(clear)" : "\"" + enchantTask.getRenameName() + "\"");
+        if (!enchantTask.itemEnchantments.isEmpty()) {
+            sb.append(' ').append('[').append(printEnchantTaskEnchantments(enchantTask)).append(']');
         }
-        if (enchant.disabledForMissingBooks) {
-            sb.append(" (disabled: a required book has no chest)");
-        } else if (!enchant.enabled) {
+        if (!enchantTask.enabled) {
             sb.append(" (disabled)");
         }
         return sb.toString();
     }
 
-    public String printEnchantEnchantments(AutoEnchantConfig.Enchant enchant) {
+    public String printEnchantTaskEnchantments(AutoEnchantConfig.EnchantTask enchantTask) {
         StringBuilder sb = new StringBuilder();
-        if (!enchant.itemEnchantments.isEmpty()) {
-            for (var entry : enchant.itemEnchantments.object2IntEntrySet()) {
+        if (!enchantTask.itemEnchantments.isEmpty()) {
+            for (var entry : enchantTask.itemEnchantments.object2IntEntrySet()) {
                 sb.append(entry.getKey());
                 sb.append(" -> ");
                 sb.append(entry.getIntValue());
@@ -788,15 +669,15 @@ public class AutoEnchantCommand extends Command {
         StringBuilder sb = new StringBuilder();
         // Priority order, not map order: with two plans for one item type the number in front has to say which one
         // the picker tries first, otherwise the listing cannot explain why a sword came out with the cheaper set.
-        var trades = MODULE.get(AutoEnchantModule.class).jobEntriesByPriority();
+        var enchantTasks = MODULE.get(AutoEnchantModule.class).taskEntriesByPriority();
         int index = 1;
-        for (var entry : trades) {
+        for (var entry : enchantTasks) {
             var id = entry.getKey();
-            var trade = entry.getValue();
+            var enchant = entry.getValue();
             sb
                 .append(index++)
                 .append(". ")
-                .append(printEnchant(id, trade))
+                .append(printEnchant(id, enchant))
                 .append("\n");
         }
         return sb.toString();

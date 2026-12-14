@@ -10,7 +10,7 @@ Everything is declared by item frames; no coordinates have to be typed in. A fra
 
 | Frame holds | Meaning |
 | --- | --- |
-| A damageable piece of equipment (enchanted or named) | A job template. Its enchantments become the target set and its name becomes the rename target. **The frame is the switch**: on the platform = job enabled, taken down = disabled but never deleted. |
+| A damageable piece of equipment (enchanted or named) | A job template. Its enchantments become the exact target set and its name becomes the rename target. A scan enables the job while its template is on the platform and disables it in place when the template is taken down - a job is never deleted, so hanging the template back restores it. |
 | Blank equipment (no enchantments, no name) | Only says where that item type is picked up; never creates or toggles a job. |
 | An enchanted book | The supply chest for that enchantment (`sharpness`, `mending`, …). |
 | An anvil (any damage stage) | The anvil restock chest. It may hold finished anvils, or iron blocks/ingots/nuggets; iron is crafted into an anvil at the nearest crafting table. |
@@ -26,7 +26,6 @@ A frame that is empty or holds anything else is decoration and is ignored.
 ```
 autoEnchant scan                 # find stations, book frames and job frames
 autoEnchant list                 # what was found, and what each job still needs
-autoEnchant batchOrder step      # advance the whole batch one merge step at a time
 autoEnchant on
 autoEnchant                      # live status
 ```
@@ -35,13 +34,12 @@ Start with `enabled` off and a test world: this plugin moves real items through 
 
 ## Commands
 
-- `autoEnchant on|off`, `scan`, `list`, `stations`, `stats`, `stats reset`, `debug`
+- `autoEnchant on|off`, `scan`, `list`
 - `autoEnchant add <id> <item> <inputPos> <outputPos>`, `del <id>`, `clear`
-- `autoEnchant set <id> on|off | inputItem <item> | inputItemChest <x> <y> <z> | outputChest <x> <y> <z> | postEnchantStore <none|to_restock|to_overflow>`
+- `autoEnchant set <id> on|off | <enchantItem> | inputItemChest <x> <y> <z> | outputChest <x> <y> <z>`
 - `autoEnchant set <id> outputEnchants add|del|clear|list`
-- `autoEnchant batchSize <n>`, `batchOrder <row|step>`
+- `autoEnchant batchSize <n>` (always follows the scanned tree step order)
 - `autoEnchant experienceSource <none|kill|exp>`, `killWindow <ticks>`, `killGap <ticks>`, `killMinKills <n>`, `ExpFarmSpot <x> <y> <z>`
-- `autoEnchant repair on|off`, `repairTimeout <seconds>`
 - `autoEnchant grindstone <x> <y> <z>`, `anvil <x> <y> <z>`, `anvilChest <x> <y> <z>`, `craftingTable <x> <y> <z>`, `anvilRestock <stacks>`
 - `autoEnchant scanRange <horizontal> <vertical>`
 - `autoEnchant actionDelay|restartDelay|openRetry|waitForInteractTimeout <ticks>`
@@ -49,11 +47,11 @@ Start with `enabled` off and a test world: this plugin moves real items through 
 
 ## Configuration
 
-`plugins/config/Auto Enchant.json`, edited through the commands above (the proxy loads plugin config at startup). Jobs live in an `enchants` map keyed by item id; book chests in `enchantBook`; the batch, XP and timing knobs sit at the top level. See [design.md](design.md) §3 for the full field table and an example.
+`plugins/config/Auto Enchant.json`, edited through the commands above (the proxy loads plugin config at startup). Jobs live in an `enchantTasks` map keyed by task id; book chests in `enchantBook`; the batch, XP and timing knobs sit at the top level. See [design.md](design.md) §3 for the full field table and an example.
 
 ## How it works, in one paragraph
 
-A batch is topped up to `batchSize` counting every piece already carried. All pieces are compared with the template first, and those carrying anything outside it are ground blank in a single grindstone window. Books are then withdrawn per step of the wiki merge tree — only the enchantment types the batch's current step still needs, at most `free slots - 1`, one whole type or none. Every merge is checked against the server's preview (cost, result enchantments, name); a piece that cannot be aligned with the tree goes to the semi-finished side instead of being re-ordered by hand. XP comes from the proxy's KillAura in short kill windows, and only its `enabled` flag is touched. A workflow that has nothing to do — a missing book chest, an empty pickup chest, every job waiting for a book — keeps the aura on and clears the mobs at the exp spot until the wait is over. A required book that no known chest supplies is different: the batch re-searches every book chest the platform knows for five full rounds, then unloads to the deposit chest and the job is switched off with its template still hanging. Stock the book and run `autoEnchant set <id> on` (or hang the book's frame) to bring the job back. Jobless stacks the bag is carrying — junk from an old pickup, an item of a deleted job — are unloaded to the deposit chest when space runs short, so a stale stack cannot starve the next book withdrawal. Finished pieces stay in the bag until the batch is done; damaged ones carrying Mending are then swapped through the offhand one at a time while the aura clears the exp spot (`repair on`, `repairTimeout`), so the batch is unloaded repaired in one pass. The bot's own AutoTotem and AutoMend are switched off for that pass and handed back after it.
+A batch is topped up to `batchSize` counting every piece already carried. Every retrieved piece is classified once: cursed equipment (binding/vanishing) is never ground or enchanted and joins the unload queue; a blank piece is enchanted as it is; a piece already exactly matching the template (all target enchantments at the exact levels, nothing extra or missing) goes straight to the enchant queue; anything else joins one disenchant queue. The whole disenchant queue is ground blank in a single grindstone window, then the batch walks the wiki merge tree step by step. Books are withdrawn per step — only the enchantment types the batch's current step still needs, at most `free slots - 1`, one whole type or none. Every merge is checked against the server's preview (cost, result enchantments, name); a piece that cannot be aligned with the tree goes to the semi-finished side instead of being re-ordered by hand. XP comes from the proxy's KillAura in short kill windows, and only its `enabled` flag is touched. A workflow that has nothing to do — an empty pickup chest, a pickup chest temporarily out of reach, no enabled task — keeps the aura on and clears the mobs at the exp spot until the wait is over. A required book that no known chest supplies is different: a post-scan audit opens every known book chest, and only the piece that needs the missing book joins the batch's unload queue — the task stays enabled and in the picker's rotation, and the periodic recheck brings it back as soon as the book is restocked. Cursed and missing-book pieces leave with the batch's single closing unload trip. Jobless stacks the bag is carrying — junk from an old pickup, an item of a deleted job — are unloaded to the deposit chest when space runs short, so a stale stack cannot starve the next book withdrawal. Finished pieces stay in the bag until the batch is done; damaged ones carrying Mending are then swapped through the offhand one at a time while the aura clears the exp spot (`repairMendingBeforeUnload`, `repairMendingTimeoutSeconds`), so the batch is unloaded repaired in one pass. The bot's own AutoTotem and AutoMend are switched off for that pass and handed back after it.
 
 The reasoning behind these rules, the measured numbers (15.4 s per piece, where the time goes, why an open click sometimes needs a retry) and the full state machine are in [design.md](design.md).
 
