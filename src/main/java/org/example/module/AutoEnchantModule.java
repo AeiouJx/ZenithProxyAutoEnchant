@@ -20,6 +20,7 @@ import com.zenith.feature.inventory.actions.ShiftClick;
 import com.zenith.feature.inventory.util.InventoryActionMacros;
 import com.zenith.feature.pathfinder.Baritone;
 import com.zenith.feature.pathfinder.PathingRequestFuture;
+import com.zenith.feature.pathfinder.movement.MovementHelper;
 import com.zenith.feature.player.Input;
 import com.zenith.feature.player.InputRequest;
 import com.zenith.feature.player.World;
@@ -1184,24 +1185,68 @@ public class AutoEnchantModule extends Module {
             config.craftingTable = craftingTable;
             changed = true;
         }
-        // The exp spot is where the BOT already stands when it works the platform. Defaulting it on the very first
-        // tick captured the login position instead: on a server where the bot spawns at the world spawn and then
-        // travels to the farm, that wrote a coordinate millions of blocks away and every XP wait failed to path
-        // there. Only default once a platform block (anvil / grindstone / crafting table) is actually in range, so
-        // the captured position is the one the bot works from. A configured spot is never moved by a later scan.
-        if (isUnset(config.ExpFarmSpot) && (anvil != null || grindstone != null || craftingTable != null)) {
+        // The exp spot is where the BOT stands when it works the platform, so every scan refreshes it from the BOT's
+        // current position - moving the farm or walking the BOT to the anvil must not leave a stale coordinate
+        // behind. Only update once a platform block (anvil / grindstone / crafting table) is actually in range: a
+        // scan run at the world spawn must not record a distant login position as the farm spot.
+        if (anvil != null || grindstone != null || craftingTable != null) {
             var player = CACHE.getPlayerCache().getThePlayer();
             if (player != null) {
-                BlockPos spot = new BlockPos((int) Math.floor(player.getX()), (int) Math.floor(player.getY()),
+                BlockPos feet = new BlockPos((int) Math.floor(player.getX()), (int) Math.floor(player.getY()),
                     (int) Math.floor(player.getZ()));
-                if (!BlockPos.ZERO.equals(spot)) {
-                    config.ExpFarmSpot = spot;
-                    info("Auto-enchant: exp farm spot defaulted to the BOT position {}", spot);
-                    changed = true;
+                if (!BlockPos.ZERO.equals(feet)) {
+                    BlockPos spot = pathableFarmSpot(feet);
+                    if (!spot.equals(feet)) {
+                        info("Auto-enchant: BOT position {} is not a pathable standing spot; using {}", feet, spot);
+                    }
+                    if (!spot.equals(config.ExpFarmSpot)) {
+                        if (isUnset(config.ExpFarmSpot)) {
+                            info("Auto-enchant: exp farm spot defaulted to the BOT position {}", spot);
+                        } else {
+                            info("Auto-enchant: exp farm spot updated to the BOT position {} (was {})",
+                                spot, config.ExpFarmSpot);
+                        }
+                        config.ExpFarmSpot = spot;
+                        changed = true;
+                    }
                 }
             }
         }
         return changed;
+    }
+
+    /**
+     * A spot the pathfinder can actually walk to. The BOT's feet cell is used as is when it is a normal standing
+     * position (walk-through feet and head, walk-on support below) - a pressure plate counts, since the pathfinder
+     * treats it as walk-through. When the BOT stands on something the pathfinder cannot target, the nearest
+     * standable cell is used instead so ExpFarmSpot never becomes an unreachable goal.
+     */
+    private BlockPos pathableFarmSpot(BlockPos feet) {
+        if (isPathableStandingSpot(feet)) return feet;
+        BlockPos best = null;
+        double bestDistance = Double.MAX_VALUE;
+        for (int dy = 0; dy >= -1; dy--) {
+            for (int dx = -2; dx <= 2; dx++) {
+                for (int dz = -2; dz <= 2; dz++) {
+                    if (dx == 0 && dz == 0 && dy == 0) continue;
+                    BlockPos candidate = feet.offset(dx, dy, dz);
+                    if (!isPathableStandingSpot(candidate)) continue;
+                    double distance = dx * dx + dz * dz + dy * dy * 4.0;
+                    if (distance < bestDistance) {
+                        bestDistance = distance;
+                        best = candidate;
+                    }
+                }
+            }
+            if (best != null) return best;
+        }
+        return feet;
+    }
+
+    private boolean isPathableStandingSpot(BlockPos feet) {
+        return MovementHelper.canWalkThrough(feet)
+            && MovementHelper.canWalkThrough(feet.x(), feet.y() + 1, feet.z())
+            && MovementHelper.canWalkOn(feet.x(), feet.y() - 1, feet.z());
     }
 
     private boolean isUnset(BlockPos pos) {
@@ -2425,6 +2470,13 @@ public class AutoEnchantModule extends Module {
      * piece of the batch that needs cleaning is put in and taken out, instead of one window per piece.
      */
     private boolean batchGrindPass;
+    /**
+     * True once the batch's single disenchant pass is over and the batch has entered its enchant phase. Each batch
+     * classifies the pieces it fetched exactly once (pickup -&gt; classify -&gt; grind -&gt; books -&gt; enchant -&gt;
+     * unload); after this latch is set the workflow never opens the grindstone again, no matter what a later adoption
+     * thinks of a piece. Cleared only when the batch is recorded or released.
+     */
+    private boolean batchEnchantPhase;
     /** Pieces the current batch grind pass still has to clean / already cleaned, for the status line and the log. */
     private int batchGrindTotal;
     private int batchGrindDone;
@@ -3319,6 +3371,25 @@ public class AutoEnchantModule extends Module {
             skipUntil.put(identityKey(stack), System.currentTimeMillis() + SKIP_COOLDOWN_MS);
             setWorkflowStatus("Cursed enchantItem kept untouched; it leaves with the batch unload");
             trace("carried cursed piece left untouched: {}", describeItem(stack));
+        }
+        // A batch can also be formed from pieces that were already in the bag (startup, a re-enabled module, work left
+        // behind by an earlier trip). They get the same single retrieval check as a fresh pickup, on every carried
+        // piece of the job, and it runs before the first book is fetched: pickup -> classify -> grind -> books ->
+        // enchant. Mixed enchantments found later in the batch are never ground - they leave with the unload queue.
+        if (!batchEnchantPhase) {
+            targetEnchants = targetEnchantsOf(target);
+            List<Integer> pendingGrind = grindCandidates(false);
+            if (!pendingGrind.isEmpty()) {
+                trace("carried batch: {} piece(s) outside the step order; one grind pass before the first book",
+                    pendingGrind.size());
+                grindRequired = true;
+                state = State.BATCH_GRIND;
+                return;
+            }
+            // No piece needs cleaning: the batch's one retrieval check is done and it now only enchants.
+            batchEnchantPhase = true;
+        }
+        if (keepCursed) {
             state = State.BATCH_NEXT_PIECE;
             return;
         }
@@ -3367,6 +3438,17 @@ public class AutoEnchantModule extends Module {
         }
         trace("reset check: {} -> {}", describeItem(stack), resetReason(stack));
         if (needsReset(stack)) {
+            if (batchEnchantPhase) {
+                // Pickup -> classify -> grind ran once for this batch. Re-adopting a piece after every merge is not a
+                // second classification: a piece that no longer stands on the template's step order appeared after
+                // the pass, so it must not reopen the grindstone. It leaves untouched with the closing unload.
+                warn("Auto-enchant: {} does not fit the template's step order after the batch entered its enchant "
+                    + "phase - it leaves with the batch unload instead of being ground again", describeItem(stack));
+                markCurrentForBatchUnload();
+                setWorkflowStatus("Carried enchantItem no longer fits the step order; it leaves with the batch unload");
+                retireCurrentPiece();
+                return;
+            }
             if (grindstoneUsable()) {
                 // Not one piece at a time: the whole batch is compared and cleaned in one grindstone pass, so the
                 // carried piece joins that pass instead of opening a window of its own.
@@ -3729,6 +3811,19 @@ public class AutoEnchantModule extends Module {
             return;
         }
         if (needsReset(item)) {
+            if (batchEnchantPhase) {
+                // The batch's retrieval check is over: a piece that only now shows enchantments outside the step
+                // order (a missing book left it mixed, or it came with a later withdrawal) is never ground a second
+                // time. It joins the batch's unload queue untouched.
+                markCurrentForBatchUnload();
+                keepDone = true;
+                operations = List.of();
+                books = List.of();
+                setWorkflowStatus("Fetched a piece outside the step order; it goes to the batch unload queue");
+                trace("handoff: {} is outside the step order and the batch is already enchanting; no second grind, "
+                    + "it joins the batch unload queue", describeItem(item));
+                return;
+            }
             if (!grindstoneUsable()) {
                 // Without a grindstone position those enchantments can never be taken off, so the piece can never
                 // equal the target: merging books into it only burns levels and books on something that is unloaded as
@@ -4247,21 +4342,30 @@ public class AutoEnchantModule extends Module {
     private void beginBatchGrind() {
         if (target == null && enchantTask != null) target = enchantTask;
         if (target == null) { state = State.NEXT_BOOK; return; }
+        // Pickup -> classify -> grind runs once per batch. After that the workflow is in its enchant phase and a piece
+        // is never sent back to the grindstone; see adoptCarried() for the pieces that no longer fit the step order.
+        if (batchEnchantPhase) {
+            if (keepCursed || keepDone) { retireCurrentPiece(); return; }
+            state = State.NEXT_BOOK;
+            return;
+        }
         if (targetEnchants == null || targetEnchants.isEmpty()) targetEnchants = targetEnchantsOf(target);
         // A cursed or already finished piece ends its own work right here; the batch's other pieces still get their
         // clean-up, but this piece must not fall through into the anvil with a plan that belongs to another item.
         boolean pieceRetired = keepCursed || keepDone;
         List<Integer> candidates = grindCandidates();
         if (candidates.isEmpty()) {
+            batchEnchantPhase = true;
             if (pieceRetired) { retireCurrentPiece(); return; }
             trace("batch grind: no carried piece needs cleaning; continuing with the enchant steps");
             state = State.NEXT_BOOK;
             return;
         }
         if (!grindstoneUsable()) {
-            // No grindstone position: those enchantments can never come off, so each piece is rejected by its own
-            // reset check when it is adopted and leaves with the batch unload instead of being retried forever.
+            // No grindstone position: those enchantments can never come off. The pieces are retired into the batch's
+            // unload queue when they are adopted, instead of being retried forever.
             trace("batch grind: {} piece(s) need cleaning but no grindstone is configured", candidates.size());
+            batchEnchantPhase = true;
             if (pieceRetired) { retireCurrentPiece(); return; }
             state = State.NEXT_BOOK;
             return;
@@ -4351,6 +4455,8 @@ public class AutoEnchantModule extends Module {
             return;
         }
         batchGrindPass = false;
+        // The batch's one disenchant pass is over: from here on it only fetches books and merges them.
+        batchEnchantPhase = true;
         trace("batch grind done: {} piece(s) cleaned in one window", batchGrindDone);
         setWorkflowStatus("Batch grind done: " + batchGrindDone + " piece(s) cleaned; fetching books for the batch");
         AutoEnchantConfig.EnchantTask job = enchantTask;
@@ -8319,6 +8425,8 @@ public class AutoEnchantModule extends Module {
         enchantTask = job;
         batchAbandoned = false;
         batchUnloadQuota.clear();
+        // A new batch gets its own single disenchant pass, and only one.
+        batchEnchantPhase = false;
         // A new batch gets its own single pre-unload repair pass.
         batchRepairDone = false;
         repairHandledSlots.clear();
@@ -8412,6 +8520,7 @@ public class AutoEnchantModule extends Module {
         enchantTask = null;
         batchPieces = 0;
         batchUnloadQuota.clear();
+        batchEnchantPhase = false;
         batchRepairDone = false;
         repairHandledSlots.clear();
         tracedFrontier = -1;
