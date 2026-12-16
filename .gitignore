@@ -42,3 +42,6 @@ build
 
 # Local deploy target (host alias and plugin directory stay off the repository)
 deploy.local.sh
+
+# Local design notes (kept out of the repository)
+/design.md
